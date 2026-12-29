@@ -1,0 +1,301 @@
+-- Recall (pure): BM25 over a memory's name, description and body, the hits
+-- expanded one hop along their `[[links]]`, superseded memories hidden unless
+-- asked for. What comes back is compact: per hit its name, type, description
+-- and the body lines that matched, with their line numbers in the file.
+--
+-- The three fields are one document with weighted term counts (a name word
+-- counts NAME_WEIGHT times, a description word DESCRIPTION_WEIGHT times), the
+-- simple form of BM25F.
+
+import std::collections::{BTreeMap, BTreeSet}
+
+import crate::memory::{Memory, Store, named, stem, superseded}
+
+pub const K1 : f64 = 1.2
+pub const B : f64 = 0.75
+pub const NAME_WEIGHT : f64 = 3.0
+pub const DESCRIPTION_WEIGHT : f64 = 2.0
+
+-- Matched body lines shown per hit, and the characters kept of each.
+pub const MAX_LINES : usize = 2
+pub const LINE_CHARS : usize = 160
+
+-- How many hits when the caller does not say, and at most.
+pub const DEFAULT_K : usize = 5
+pub const MAX_K : usize = 50
+
+-- Linked memories listed after the hits, at most.
+pub const MAX_LINKED : usize = 3
+
+-- Words too common to tell memories apart.
+pub const STOP : &[&str] = &["the", "and", "for", "are", "but", "not", "you", "all", "any", "can", "had", "her", "was", "one", "our", "out", "has", "have", "his", "how", "its", "may", "new", "now", "old", "see", "two", "who", "did", "get", "let", "say", "she", "too", "use", "that", "this", "with", "from", "they", "will", "what", "when", "your", "into", "than", "then", "them", "been", "were", "which", "their", "there", "would", "should", "could", "about", "also", "only", "does", "is", "it", "in", "on", "of", "to", "a", "an", "or", "as", "at", "be", "by", "do", "if", "no", "so", "up", "we", "my", "me", "i", "please", "add", "make", "want", "need", "just", "again", "today", "like", "some", "here", "thing", "help", "this", "these", "those", "it's", "i'm"]
+
+usize_f : usize -> f64
+usize_f n = f64::from ((u32::try_from n).unwrap_or u32::MAX)
+
+-- A word as it is compared: lower case, a plural `s` dropped.
+stemmed : &str -> String
+stemmed word =
+  lower = word.to_lowercase ()
+  | lower.len () > 3 && lower.ends_with 's' && !lower.ends_with "ss" = ((lower.get (0..lower.len () - 1)).unwrap_or (&lower)).to_string ()
+  | _                                                               = lower
+
+-- The words of a text as recall compares them, in order, repeats kept.
+pub tokens : &str -> Vec String
+tokens text =
+  spaced = (text.chars ().map (\c -> blank_of c)).collect () : String
+  ((spaced.split_whitespace ().filter (\w -> !STOP.contains (&w.to_lowercase ().as_str ()))).map (\w -> stemmed w)).collect ()
+
+-- Punctuation becomes a space.
+blank_of : char -> char
+blank_of c =
+  | c.is_alphanumeric () = c
+  | _                    = ' '
+
+-- Weighted term counts of one memory, and its weighted length.
+@derive Debug Clone
+data Doc
+  terms  (BTreeMap String f64)
+  length f64
+
+counted : &mut BTreeMap String f64 -> &str -> f64 -> f64
+counted terms text weight =
+  mut n = 0 : usize
+  mut it = (tokens text).into_iter ()
+  loop
+    Some t = it.next () else break
+    *((terms.entry t).or_insert 0.0) += weight
+    n += 1
+  usize_f n * weight
+
+doc_of : &Memory -> Doc
+doc_of m =
+  mut terms = BTreeMap::new () : BTreeMap String f64
+  name_len  = counted (&mut terms) (&m.name) NAME_WEIGHT
+  desc_len  = counted (&mut terms) (&m.description) DESCRIPTION_WEIGHT
+  body_len  = counted (&mut terms) (&m.body) 1.0
+  Doc {
+    terms,
+    length = name_len + desc_len + body_len,
+  }
+
+-- The BM25 score of every memory for the query's distinct words.
+pub scores : &Store -> &str -> Vec f64
+scores store query =
+  docs  = (store.memories.iter ().map (\m -> doc_of m)).collect () : Vec Doc
+  words = ((tokens query).into_iter ()).collect () : BTreeSet String
+  n     = usize_f $ docs.len ()
+  total = (docs.iter ().map (\d -> d.length)).sum () : f64
+  avg   =
+    | docs.is_empty () || total <= 0.0 = 1.0
+    | _                                = total / n
+  mut idf = BTreeMap::new () : BTreeMap String f64
+  mut it = words.iter ()
+  loop
+    Some w = it.next () else break
+    df = usize_f $ (docs.iter ().filter (\d -> d.terms.contains_key w)).count ()
+    idf.insert (w.clone ()) ((1.0 + (n - df + 0.5) / (df + 0.5)).ln ())
+  (docs.iter ().map (\d -> bm25 d (&idf) avg)).collect ()
+
+bm25 : &Doc -> &BTreeMap String f64 -> f64 -> f64
+bm25 d idf avg =
+  mut score = 0.0 : f64
+  mut it = idf.iter ()
+  loop
+    Some (w, weight) = it.next () else break
+    tf = (d.terms.get w).copied ().unwrap_or 0.0
+    | tf > 0.0 =
+      score += weight * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * d.length / avg))
+  score
+
+-- Text cut to at most `n` characters, with an ellipsis when cut.
+pub clipped : &str -> usize -> String
+clipped text n =
+  t = text.trim ()
+  | t.chars ().count () <= n = t.to_string ()
+  | _                        = "{(t.chars ().take n).collect () : String}…"
+
+-- The body lines that hold most of the query's words (blank ones never), at
+-- most MAX_LINES, in file order, each with its line number in the file.
+pub matched_lines : &Memory -> &str -> Vec (usize, String)
+matched_lines m query =
+  words = ((tokens query).into_iter ()).collect () : BTreeSet String
+  mut ranked = Vec::new () : Vec (usize, usize, String)
+  mut it = (m.body.lines ()).enumerate ()
+  loop
+    Some (i, line) = it.next () else break
+    found = ((tokens line).into_iter ()).collect () : BTreeSet String
+    shared = (found.intersection (&words)).count ()
+    | shared > 0 = ranked.push ((shared, m.body_line + i, clipped line LINE_CHARS))
+  ranked.sort_by (\a b -> (b.0.cmp (&a.0)).then (a.1.cmp (&b.1)))
+  mut top = ((ranked.into_iter ().take MAX_LINES).map (\r -> (r.1, r.2))).collect () : Vec (usize, String)
+  top.sort ()
+  top
+
+@derive Debug Clone PartialEq
+pub data Hit
+  pub memory Memory
+  pub score  f64
+  pub lines  (Vec (usize, String))
+
+@derive Debug Clone PartialEq
+pub data Recalled
+  pub query  String
+  pub hits   (Vec Hit)
+  -- One hop along the hits' links: memories that matched nothing themselves.
+  pub linked (Vec Memory)
+  -- Superseded memories that matched, left out.
+  pub hidden usize
+  pub total  usize
+
+-- The top `k` memories for `query`; `all` keeps superseded ones.
+pub recall : &Store -> &str -> usize -> bool -> Recalled
+recall store query k all =
+  s = scores store query
+  mut ranked = ((store.memories.iter ().zip (s.iter ())).filter (\p -> *p.1 > 0.0)).collect () : Vec (&Memory, &f64)
+  ranked.sort_by (\a b -> (b.1.total_cmp a.1).then (a.0.file.cmp (&b.0.file)))
+  hidden = (ranked.iter ().filter (\p -> !all && superseded p.0)).count ()
+  hits   = (((ranked.into_iter ().filter (\p -> all || !superseded p.0)).take k).map (\p -> Hit {
+    memory = p.0.clone (),
+    score = *p.1,
+    lines = matched_lines p.0 query,
+  })).collect () : Vec Hit
+  Recalled {
+    query = query.to_string (),
+    linked = linked_of store (&hits) k all,
+    hits,
+    hidden,
+    total = store.memories.len (),
+  }
+
+-- The memories the hits link to, each once, hits themselves left out, at most `k`.
+linked_of : &Store -> &[Hit] -> usize -> bool -> Vec Memory
+linked_of store hits k all =
+  mut out = Vec::new () : Vec Memory
+  mut it = hits.iter ()
+  loop
+    Some h = it.next () else break
+    mut links = h.memory.links.iter ()
+    loop
+      Some target = links.next () else break
+      | named store target is Some m =
+        fresh = !(hits.iter ().any (\x -> x.memory.file == m.file)) && !(out.iter ().any (\x -> x.file == m.file))
+        | fresh && (all || !superseded (&m)) && out.len () < std::cmp::min k MAX_LINKED = out.push m
+  out
+
+-- `name`, plus the file when it is not `name.md`.
+pub title : &Memory -> String
+title m =
+  | stem (&m.file) == m.name = m.name.clone ()
+  | _                        = "{m.name} ({m.file})"
+
+kind_tag : &Memory -> String
+kind_tag m =
+  | m.kind.is_empty () = String::new ()
+  | _                  = " [{m.kind}]"
+
+-- The answer an agent reads.
+pub rendered : &Recalled -> &str -> String
+rendered r dir =
+  mut out = String::new ()
+  hidden =
+    | r.hidden == 0 = String::new ()
+    | _             = ", {r.hidden} superseded hidden (all=true shows them)"
+  | r.hits.is_empty () = out.push_str (&"no memory matches \"{r.query}\" ({r.total} in {dir}{hidden})\n")
+  | _                  =
+    out.push_str (&"{r.hits.len ()} of {r.total} memories for \"{r.query}\" in {dir}{hidden}\n")
+    mut it = r.hits.iter ()
+    loop
+      Some h = it.next () else break
+      out.push_str (&"{title (&h.memory)}{kind_tag (&h.memory)}: {clipped (&h.memory.description) 240}\n")
+      | &h.memory.superseded_by is Some by = out.push_str (&"  superseded by {by}\n")
+      mut lines = h.lines.iter ()
+      loop
+        Some (n, line) = lines.next () else break
+        out.push_str (&"  {n}: {line}\n")
+    mut more = r.linked.iter ()
+    loop
+      Some m = more.next () else break
+      out.push_str (&"linked: {title m}: {clipped (&m.description) 120}\n")
+  out
+
+@cfg test
+mem : &str -> &str -> &str -> Memory
+mem name description body = crate::memory::parse (&"{name}.md") (&"---\nname: {name}\ndescription: {description}\nmetadata:\n  type: project\n---\n{body}")
+
+@cfg test
+store : Vec Memory -> Store
+store memories = Store {
+  memories,
+  listed = Vec::new (),
+  indexed = true,
+  index = String::new (),
+}
+
+@cfg test
+fixture : Store
+fixture = store $ [mem "muninn-first" "test hosts on muninn first" "Deploys go to muninn.\n\nThen drakkar, see [[no-root]].", mem "no-root" "no root actions on hosts" "Never sudo.", mem "wow-gear" "gear goals in the game" "Wants a trinket.", mem "old-muninn" "an old host" "gone", crate::memory::parse "loose-note.md" "a loose note about trinkets"].to_vec ()
+
+test "words: lower case, plurals folded, stop words and punctuation out"
+  assert_eq! \-> tokens "The Hosts, on muninn-first!" \-> ["host".to_string (), "muninn".to_string (), "first".to_string ()].to_vec ()
+  assert_eq! \-> stemmed "class" \-> "class"
+  assert_eq! \-> stemmed "gas" \-> "gas"
+
+test "best first; a name or description match beats a body-only one"
+  s = fixture ()
+  r = recall (&s) "muninn drakkar" 5 false
+  names = (r.hits.iter ().map (\h -> h.memory.name.clone ())).collect () : Vec String
+  assert_eq! \-> names \-> ["muninn-first".to_string (), "old-muninn".to_string ()].to_vec ()
+  assert! \-> r.hits[0].score > r.hits[1].score
+  assert_eq! \-> r.hits[0].lines \-> [(7, "Deploys go to muninn.".to_string ()), (9, "Then drakkar, see [[no-root]].".to_string ())].to_vec ()
+  body = recall (&s) "never" 5 false
+  name = recall (&s) "root" 5 false
+  assert! \-> name.hits[0].score > body.hits[0].score
+
+test "one hop along links; linked memories are not hits"
+  s = fixture ()
+  r = recall (&s) "deploys" 5 false
+  assert_eq! \-> r.hits.len () \-> 1
+  linked = (r.linked.iter ().map (\m -> m.name.clone ())).collect () : Vec String
+  assert_eq! \-> linked \-> ["no-root".to_string ()].to_vec ()
+  none = recall (&s) "deploys" 0 false
+  assert! \-> none.hits.is_empty () && none.linked.is_empty ()
+
+test "superseded memories are hidden unless asked for, and counted"
+  mut s = fixture ()
+  s.memories[3].superseded_by := Some ("muninn-first".to_string ())
+  r = recall (&s) "muninn" 5 false
+  assert_eq! \-> r.hits.len () \-> 1
+  assert_eq! \-> r.hidden \-> 1
+  text = rendered (&r) "/m"
+  assert! \-> text.contains "1 superseded hidden" \-> "{text}"
+  every = recall (&s) "muninn" 5 true
+  assert_eq! \-> every.hits.len () \-> 2
+  assert_eq! \-> every.hidden \-> 0
+  shown = rendered (&every) "/m"
+  assert! \-> shown.contains "  superseded by muninn-first" \-> "{shown}"
+
+test "rendered: header, title with the file when it differs, lines, linked"
+  s = fixture ()
+  r = rendered (&recall (&s) "trinkets" 5 false) "/m"
+  assert! \-> r.starts_with "2 of 5 memories for \"trinkets\" in /m\n" \-> "{r}"
+  assert! \-> r.contains "wow-gear [project]: gear goals in the game\n  7: Wants a trinket.\n" \-> "{r}"
+  assert! \-> r.contains "loose-note: \n" \-> "{r}"
+  linked = rendered (&recall (&s) "deploys" 5 false) "/m"
+  assert! \-> linked.ends_with "linked: no-root: no root actions on hosts\n" \-> "{linked}"
+  odd = Memory {
+    name = "other".to_string (),
+    ...s.memories[0].clone ()
+  }
+  assert_eq! \-> title (&odd) \-> "other (muninn-first.md)"
+
+test "nothing matches: one line; an empty store and an empty query score nothing"
+  s = fixture ()
+  assert_eq! \-> rendered (&recall (&s) "zebra" 5 false) "/m" \-> "no memory matches \"zebra\" (5 in /m)\n"
+  assert! \-> (recall (&s) "the of" 5 false).hits.is_empty ()
+  empty = store $ Vec::new ()
+  assert! \-> (scores (&empty) "muninn").is_empty ()
+
+test "clipped keeps whole characters"
+  assert_eq! \-> clipped "  äöü  " 2 \-> "äö…"
+  assert_eq! \-> clipped "abc" 3 \-> "abc"

@@ -15,6 +15,23 @@ pub class Printer
 pub class Exiting
   exit : &Self -> u8 -> Effect () Never
 
+-- Standard input: one line at a time (None at its end), or all of it.
+pub class Reading
+  line : &Self -> Effect (Option String) Never
+  all  : &Self -> Effect String Never
+
+-- The memory directory. `listing` is every `*.md` file in it, name and text.
+-- `create` writes a new file and fails if it exists (making the directory if
+-- need be); `replace` writes a file whole, atomically.
+pub class Storing
+  listing : &Self -> String -> Effect (Result (Vec (String, String)) String) Never
+  create  : &Self -> String -> String -> Effect (Result () String) Never
+  replace : &Self -> String -> String -> Effect (Result () String) Never
+
+-- The time, in milliseconds since 1970.
+pub class Ticking
+  millis : &Self -> Effect u64 Never
+
 @derive Clone
 pub newtype Stdout = Stdout
   pub inner (Arc (dyn Printer + Send + Sync))
@@ -27,7 +44,19 @@ pub newtype Stderr = Stderr
 pub newtype Exit = Exit
   pub inner (Arc (dyn Exiting + Send + Sync))
 
-pub type AppEnv = caps!(Stdout, Stderr, Exit)
+@derive Clone
+pub newtype Stdin = Stdin
+  pub inner (Arc (dyn Reading + Send + Sync))
 
-pub env : Stdout -> Stderr -> Exit -> AppEnv
-env out err exit = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) HNil))
+@derive Clone
+pub newtype Disk = Disk
+  pub inner (Arc (dyn Storing + Send + Sync))
+
+@derive Clone
+pub newtype Clock = Clock
+  pub inner (Arc (dyn Ticking + Send + Sync))
+
+pub type AppEnv = caps!(Stdout, Stderr, Exit, Stdin, Disk, Clock)
+
+pub env : Stdout -> Stderr -> Exit -> Stdin -> Disk -> Clock -> AppEnv
+env out err exit input disk clock = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) (HCons (Arc::new input) (HCons (Arc::new disk) (HCons (Arc::new clock) HNil)))))

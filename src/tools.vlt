@@ -1,0 +1,123 @@
+-- The three tools (pure): what a call's arguments ask, and the answer to the
+-- read-only ones over a loaded directory. `remember` writes; app.vlt runs it.
+
+import serde_json::{Map, Value}
+
+import crate::cli::Tool
+import crate::lint::findings
+import crate::memory::Store
+import crate::recall::{DEFAULT_K, MAX_K, recall, rendered}
+import crate::remember::Asked
+
+-- A tool's answer: the text the agent reads, whether it is an error, and the
+-- exit status it is on the command line (0, 1 for lint findings, 2 for an error).
+@derive Debug Clone PartialEq Eq
+pub data Answer
+  pub text  String
+  pub error bool
+  pub code  u8
+
+pub ok_answer : String -> Answer
+ok_answer text = Answer {
+  text,
+  error = false,
+  code = 0,
+}
+
+pub err_answer : String -> Answer
+err_answer text = Answer {
+  text = "vmem: {text}\n",
+  error = true,
+  code = 2,
+}
+
+-- The answer to recall or lint over `store` (remember is not answered here).
+pub answered : &Tool -> &Store -> &str -> Answer
+answered tool store dir =
+  | tool is Tool::Recall query k all = ok_answer $ rendered (&recall store query (*k) (*all)) dir
+  | _                                =
+    found = findings store
+    text  = crate::lint::rendered (&found) (store.memories.len ())
+    Answer {
+      code = (u8::from (!found.is_empty ())),
+      text,
+      error = false,
+    }
+
+str_arg : &Value -> &str -> Option String
+str_arg args key = ((args.get key).and_then (\v -> v.as_str ())).map (\s -> s.to_string ())
+
+-- A tools/call's name and arguments to the tool.
+pub tool_of : &str -> &Value -> Result Tool String
+tool_of name args =
+  | name == "recall"   =
+    query = (str_arg args "query").unwrap_or_default ()
+    k     = ((args.get "k").and_then (\v -> v.as_u64 ())).map_or DEFAULT_K (\n -> clamp n)
+    all   = ((args.get "all").and_then (\v -> v.as_bool ())).unwrap_or false
+    | query.trim ().is_empty () = Err ("recall needs a query".to_string ())
+    | _                         = Ok (Tool::Recall query k all)
+  | name == "remember" = Ok (Tool::Remember (Asked {
+    name = (str_arg args "name").unwrap_or_default (),
+    description = (str_arg args "description").unwrap_or_default (),
+    kind = (str_arg args "type").unwrap_or_default (),
+    body = (str_arg args "body").unwrap_or_default (),
+    title = str_arg args "title",
+  }))
+  | name == "lint"     = Ok Tool::Lint
+  | _                  = Err "vmem has no tool {name}: recall, remember and lint"
+
+clamp : u64 -> usize
+clamp n = ((usize::try_from n).unwrap_or MAX_K).clamp 1 MAX_K
+
+obj : Vec (&str, Value) -> Value
+obj pairs = Value::Object ((pairs.into_iter ().map (\p -> (p.0.to_string (), p.1))).collect () : Map String Value)
+
+described : &'static str -> &str -> &str -> (&'static str, Value)
+described name kind text = (name, obj $ [("type", Value::from kind), ("description", Value::from text)].to_vec ())
+
+tool_def : bool -> &str -> &str -> Vec (&str, Value) -> Vec (&str) -> Value
+tool_def read_only name text props required =
+  schema      = obj $ [("type", Value::from "object"), ("properties", obj props), ("required", Value::Array $ (required.iter ().map (\r -> Value::from $ *r)).collect ()), ("additionalProperties", Value::Bool false)].to_vec ()
+  annotations = obj $ [("readOnlyHint", Value::Bool read_only), ("idempotentHint", Value::Bool read_only), ("openWorldHint", Value::Bool false)].to_vec ()
+  obj $ [("name", Value::from name), ("description", Value::from text), ("inputSchema", schema), ("annotations", annotations)].to_vec ()
+
+-- The tools, as tools/list gives them.
+pub definitions : Vec Value
+definitions =
+  recall_def   = tool_def true "recall" "Recall memories (facts, decisions, feedback) that bear on a question: BM25 over each memory's name, description and body, best first, plus the memories the hits link to. Each hit: name [type]: description, then the body lines that matched with their line numbers. Superseded memories are hidden unless all=true." ([described "query" "string" "words to look for", described "k" "integer" "most hits (default 5, at most 50)", described "all" "boolean" "include superseded memories (default false)"].to_vec ()) $ ["query"].to_vec ()
+  remember_def = tool_def false "remember" "Save a new memory: one fact per file, in Claude Code's memory format, and its line in MEMORY.md. A taken name is refused: update that file instead. Recall first to avoid duplicates." ([described "name" "string" "file name: lower case, digits, dashes (e.g. small-commits)", described "description" "string" "one line: what the memory says, specific enough to recall it by", described "type" "string" "user, feedback, project or reference", described "body" "string" "the fact, then **Why:** and **How to apply:** lines; [[name]] links other memories", described "title" "string" "MEMORY.md link text (default: the name in words)"].to_vec ()) $ ["name", "description", "type", "body"].to_vec ()
+  lint_def     = tool_def true "lint" "Check the memory directory: dangling [[links]], duplicate descriptions, superseded chains, files MEMORY.md does not list, missing frontmatter." (Vec::new ()) $ Vec::new ()
+  [recall_def, remember_def, lint_def].to_vec ()
+
+@cfg test
+store_of : &[(&str, &str)] -> Store
+store_of files = crate::memory::store_of $ (files.iter ().map (\f -> (f.0.to_string (), f.1.to_string ()))).collect ()
+
+test "recall and lint answers; lint exits 1 on findings"
+  s = store_of (&[("a.md", "---\nname: a\ndescription: muninn host\ntype: project\n---\nbody"), ("MEMORY.md", "- [A](a.md)")])
+  r = answered (&Tool::Recall ("muninn".to_string ()) 5 false) (&s) "/m"
+  assert! \-> r.text.starts_with "1 of 1 memories" && r.code == 0 && !r.error \-> "{r.text}"
+  clean = answered (&Tool::Lint) (&s) "/m"
+  assert_eq! \-> clean.code \-> 0
+  dirty = answered (&Tool::Lint) (&store_of (&[("a.md", "x")])) "/m"
+  assert_eq! \-> dirty.code \-> 1
+  e = err_answer ("no".to_string ())
+  assert! \-> e.error && e.code == 2 && e.text == "vmem: no\n"
+
+test "tool calls: arguments read, k clamped, unknown tools refused"
+  args = json "{{\"query\": \"x\", \"k\": 900, \"all\": true}}"
+  assert_eq! \-> tool_of "recall" (&args) \-> Ok (Tool::Recall ("x".to_string ()) MAX_K true)
+  zero = json "{{\"query\": \"x\", \"k\": 0}}"
+  assert_eq! \-> tool_of "recall" (&zero) \-> Ok (Tool::Recall ("x".to_string ()) 1 false)
+  assert_eq! \-> tool_of "recall" (&Value::Null) \-> Err ("recall needs a query".to_string ())
+  assert_eq! \-> tool_of "lint" (&Value::Null) \-> Ok Tool::Lint
+  rem = json "{{\"name\": \"n\", \"description\": \"d\", \"type\": \"user\", \"body\": \"b\"}}"
+  assert! \-> matches!(tool_of("remember", &rem), Ok(Tool::Remember(a)) if a.name == "n" && a.body == "b" && a.title.is_none())
+  assert_eq! \-> tool_of "fly" (&Value::Null) \-> Err ("vmem has no tool fly: recall, remember and lint".to_string ())
+  defs = definitions ()
+  assert_eq! \-> defs.len () \-> 3
+  assert! \-> defs.iter ().all (\d -> d["inputSchema"]["type"] == "object")
+
+@cfg test
+json : &str -> Value
+json text = (serde_json::from_str text).expect "json"

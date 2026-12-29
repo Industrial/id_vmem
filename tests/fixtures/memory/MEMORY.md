@@ -1,0 +1,4 @@
+- [Test host first](test-host-first.md) — anything run on a real host goes to the test host first
+- [No root on hosts](no-root-on-hosts.md) — agents never run root actions on real hosts
+- [Small commits](small-commits.md) — one logical change per commit
+- [Old build pin](old-build-pin.md) — the compiler was pinned to 1.0
