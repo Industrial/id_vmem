@@ -1,16 +1,33 @@
--- The binary itself: what it prints, and its exit codes.
+-- The binary itself, on the synthetic memory directory in tests/fixtures/memory
+-- (a copy of it where a test writes): what it prints, and its exit codes.
 
-import std::process::{Command, Output}
+import std::io::Write
+import std::process::{ChildStdin, Command, Output, Stdio}
 
 const BIN : &str = env! \-> "CARGO_BIN_EXE_vmem"
 
 const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
-run : &[&str] -> Output
-run args =
+fixture : String
+fixture = "{env! \-> "CARGO_MANIFEST_DIR"}/tests/fixtures/memory"
+
+fed : ChildStdin -> &str -> ()
+fed pipe input =
+  mut pipe = pipe
+  (pipe.write_all (input.as_bytes ())).ok ()
+  ()
+
+run_in : &str -> &[&str] -> &str -> Output
+run_in dir args input =
   mut c = Command::new BIN
   c.args args
-  (c.output ()).expect "the binary runs"
+  c.env "VMEM_DIR" dir
+  c.stdin (Stdio::piped ())
+  c.stdout (Stdio::piped ())
+  c.stderr (Stdio::piped ())
+  mut child = (c.spawn ()).expect "the binary runs"
+  | child.stdin.take () is Some p = fed p input
+  (child.wait_with_output ()).expect "it ends"
 
 out : &Output -> String
 out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
@@ -18,21 +35,68 @@ out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
 err : &Output -> String
 err o = (String::from_utf8_lossy (&o.stderr)).into_owned ()
 
-test "it greets the world, or a name, and exits 0"
-  world = run (&[])
-  assert_eq! \-> world.status.code () \-> Some 0
-  assert_eq! \-> out (&world) \-> "hello, world\n"
-  assert_eq! \-> err (&world) \-> ""
-  ada = run (&["ada"])
-  assert_eq! \-> out (&ada) \-> "hello, ada\n"
+-- A writable copy of the fixture.
+copied : &str -> String
+copied tag =
+  dir = (std::env::temp_dir ()).join "vmem-suite-{tag}-{std::process::id ()}"
+  (std::fs::remove_dir_all $ &dir).ok ()
+  (std::fs::create_dir_all $ &dir).ok ()
+  mut it = ((std::fs::read_dir (fixture ())).expect "the fixture").flatten ()
+  loop
+    Some e = it.next () else break
+    (std::fs::copy (e.path ()) (dir.join (e.file_name ()))).ok ()
+  dir.to_string_lossy ().to_string ()
 
-test "--version says the crate's version"
-  v = run (&["--version"])
-  assert_eq! \-> v.status.code () \-> Some 0
+test "recall: best first, the matched lines, one hop of links, superseded hidden"
+  r = run_in (&fixture ()) (&["recall", "deploy", "to", "the", "test", "host"]) ""
+  assert_eq! \-> r.status.code () \-> Some 0
+  text = out (&r)
+  assert! \-> text.contains "test-host-first [feedback]: anything run on a real host goes to the test host first\n  10: Deploy to the test host (rook)" \-> "{text}"
+  assert! \-> text.contains "linked: no-root-on-hosts" || text.contains "no-root-on-hosts [feedback]" \-> "{text}"
+  pin = out (&run_in (&fixture ()) (&["recall", "compiler", "pin"]) "")
+  assert! \-> pin.contains "build-pin [reference]" && pin.contains "1 superseded hidden" && !pin.contains "old-build-pin [" \-> "{pin}"
+  every = out (&run_in (&fixture ()) (&["recall", "compiler", "pin", "--all"]) "")
+  assert! \-> every.contains "old-build-pin [reference]" && every.contains "superseded by build-pin" \-> "{every}"
+
+test "lint finds the dangling link and the unlisted file, exit 1"
+  r = run_in (&fixture ()) (&["lint"]) ""
+  assert_eq! \-> r.status.code () \-> Some 1
+  assert_eq! \-> out (&r) \-> "dangling small-commits.md: [[review-rules]] names no memory\nunlisted build-pin.md: not in MEMORY.md\n2 findings in 5 memories\n"
+
+test "remember writes a copy, refuses the name again; the fixture is untouched"
+  dir = copied "remember"
+  r   = run_in (&dir) (&["remember", "--name", "use-rook", "--description", "rook is the test host", "--type", "project"]) "rook first.\n"
+  assert_eq! \-> (r.status.code (), out (&r)) \-> (Some 0, "remembered use-rook.md (and its MEMORY.md line)\n".to_string ())
+  file = (std::fs::read_to_string (&"{dir}/use-rook.md")).expect "written"
+  assert! \-> file.starts_with "---\nname: use-rook\ndescription: \"rook is the test host\"\nmetadata:\n  node_type: memory\n  type: project\n  modified: 20" \-> "{file}"
+  index = (std::fs::read_to_string (&"{dir}/MEMORY.md")).expect "index"
+  assert! \-> index.ends_with "- [Use rook](use-rook.md) — rook is the test host\n" \-> "{index}"
+  again = run_in (&dir) (&["remember", "--name", "use-rook", "--description", "x", "--type", "project"]) "y"
+  assert_eq! \-> again.status.code () \-> Some 2
+  assert! \-> (err (&again)).contains "update that file" \-> "{err (&again)}"
+  found = out (&run_in (&dir) (&["recall", "rook"]) "")
+  assert! \-> found.contains "use-rook [project]" \-> "{found}"
+  assert! \-> !(std::path::Path::new (&"{fixture ()}/use-rook.md")).exists ()
+  (std::fs::remove_dir_all $ &dir).ok ()
+
+test "the hook answers JSON for a matching prompt and nothing for another"
+  hit = run_in (&fixture ()) (&["hook", "user-prompt-submit", "--min", "0"]) "{{\"prompt\":\"deploy to the test host rook\",\"cwd\":\"/nowhere\"}}"
+  assert_eq! \-> hit.status.code () \-> Some 0
+  assert! \-> (out (&hit)).starts_with "{{\"hookSpecificOutput\":" && (out (&hit)).contains "test-host-first" \-> "{out (&hit)}"
+  miss = run_in (&fixture ()) (&["hook", "user-prompt-submit"]) "{{\"prompt\":\"what is the weather\"}}"
+  assert_eq! \-> (miss.status.code (), out (&miss)) \-> (Some 0, String::new ())
+
+test "mcp answers each line and ends with stdin"
+  r = run_in (&fixture ()) (&["mcp"]) "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"lint\"}}}}\n"
+  assert_eq! \-> r.status.code () \-> Some 0
+  lines = (out (&r)).lines ().count ()
+  assert_eq! \-> lines \-> 2
+
+test "--version, dir, and a bad command line"
+  v = run_in (&fixture ()) (&["--version"]) ""
   assert_eq! \-> out (&v) \-> format! \-> "vmem {VERSION}\n"
-
-test "a bad command line exits 2 with the usage on stderr"
-  bad = run (&["--loud"])
+  d = run_in "/some/where" (&["dir"]) ""
+  assert_eq! \-> out (&d) \-> "/some/where\n"
+  bad = run_in (&fixture ()) (&["--loud"]) ""
   assert_eq! \-> bad.status.code () \-> Some 2
-  assert_eq! \-> out (&bad) \-> ""
   assert! \-> (err (&bad)).contains "usage: vmem" \-> "{err (&bad)}"
