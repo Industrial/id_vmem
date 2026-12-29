@@ -1,45 +1,21 @@
 -- The program over the capabilities in `ports.vlt`. Every decision is a plain
--- function (`outcome`); the effects only print and set the exit status, so the
--- tests below run the whole program on in-memory capabilities.
+-- function in the other modules; the effects here only read the directory,
+-- write a new memory, read stdin, print and set the exit status, so the tests
+-- below run the whole program on in-memory capabilities.
+--
+-- The MCP server is one step (read a line, answer it, say whether to go on)
+-- repeated on `Schedule::forever` while stdin is open.
 
-import id_effect::{Effect, Need, Never, need}
+import id_effect::{Effect, Need, Never, Schedule, need, succeed}
 
-import crate::cli::{Command, USAGE, greeting, parse_args}
-import crate::ports::{AppEnv, Exit, Stderr, Stdout}
+import crate::cli::{Command, Place, Tool, USAGE, memory_dir, parse_args}
+import crate::memory::{INDEX_FILE, Store, store_of}
+import crate::mcp::{Incoming, called, incoming}
+import crate::ports::{AppEnv, Clock, Disk, Exit, Stderr, Stdin, Stdout}
+import crate::remember::{Asked, Writes, decided, iso_of}
+import crate::tools::{Answer, answered, err_answer, ok_answer}
 
 pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
-
--- What to print on stdout and stderr, and the exit status: 0, or 2 for a bad
--- command line.
-@derive Debug Clone PartialEq Eq
-pub data Outcome
-  pub output String
-  pub error  String
-  pub code   u8
-
-done : String -> Outcome
-done output = Outcome {
-  output,
-  error = String::new (),
-  code = 0,
-}
-
-answer : Command -> Outcome
-answer command =
-  | command is Command::Greet name = done $ greeting (&name)
-  | command is Command::Help       = done "{USAGE}\n"
-  | command is Command::Version    = done "vmem {VERSION}\n"
-
--- The arguments (the program's name left out) to what the program does.
-pub outcome : &[String] -> Outcome
-outcome args =
-  parsed = parse_args args
-  | parsed is Ok command = answer command
-  | parsed is Err why    = Outcome {
-    output = String::new (),
-    error = "vmem: {why}\n{USAGE}\n",
-    code = 2,
-  }
 
 say : String -> Effect () Never AppEnv
 say text =
@@ -56,16 +32,148 @@ exit_with code =
   exit : Need Exit = need ()
   exit.flat_map (move \x -> (x.inner.exit code).any_env ())
 
--- Print, then set the status.
-pub program : Vec String -> Effect () Never AppEnv
-program args =
-  o = outcome (&args)
-  code  = o.code
-  error = o.error
-  ((say o.output).flat_map (move \_ -> warn error)).flat_map (move \_ -> exit_with code)
+read_line : Effect (Option String) Never AppEnv
+read_line =
+  input : Need Stdin = need ()
+  input.flat_map (move \i -> (i.inner.line ()).any_env ())
 
--- In-memory capabilities: printers and an exit status that record what they
--- were given.
+read_all : Effect String Never AppEnv
+read_all =
+  input : Need Stdin = need ()
+  input.flat_map (move \i -> (i.inner.all ()).any_env ())
+
+now : Effect u64 Never AppEnv
+now =
+  clock : Need Clock = need ()
+  clock.flat_map (move \c -> (c.inner.millis ()).any_env ())
+
+-- The directory's memories.
+loaded : String -> Effect (Result Store String) Never AppEnv
+loaded dir =
+  disk : Need Disk = need ()
+  (disk.flat_map (move \d -> (d.inner.listing dir).any_env ())).map (\r -> r.map (\files -> store_of files))
+
+create : String -> String -> Effect (Result () String) Never AppEnv
+create path text =
+  disk : Need Disk = need ()
+  disk.flat_map (move \d -> (d.inner.create path text).any_env ())
+
+replace : String -> String -> Effect (Result () String) Never AppEnv
+replace path text =
+  disk : Need Disk = need ()
+  disk.flat_map (move \d -> (d.inner.replace path text).any_env ())
+
+-- The answer to recall or lint from a load.
+read_only : Result Store String -> Tool -> String -> Answer
+read_only r tool dir =
+  | r is Ok s = answered (&tool) (&s) (&dir)
+  | r is Err why = err_answer why
+
+-- One tool call on the directory.
+pub run_tool : String -> Tool -> Effect Answer Never AppEnv
+run_tool dir tool =
+  | &tool is Tool::Remember asked =
+    a = asked.clone ()
+    ((loaded (dir.clone ())).zip (now ())).flat_map (move \p -> written dir a p.0 p.1)
+  | _                             = (loaded (dir.clone ())).map (move \r -> read_only r tool dir)
+
+-- remember: the new file first (refused if it exists), then MEMORY.md.
+written : String -> Asked -> Result Store String -> u64 -> Effect Answer Never AppEnv
+written dir asked r millis =
+  | r is Err why = succeed (err_answer why)
+  | r is Ok s    =
+    plan = decided (&s) (&asked) (&iso_of millis)
+    | plan is Err why = succeed (err_answer why)
+    | plan is Ok w    =
+      path = "{dir}/{w.file}"
+      (create path (w.text.clone ())).flat_map (move \c -> indexed dir w c)
+
+indexed : String -> Writes -> Result () String -> Effect Answer Never AppEnv
+indexed dir w created =
+  | created is Err why = succeed (err_answer why)
+  | _                  =
+    file = w.file.clone ()
+    (replace "{dir}/{INDEX_FILE}" w.index).map (move \r -> after_index file r)
+
+after_index : String -> Result () String -> Answer
+after_index file r =
+  | r is Err why = err_answer "{file} written, but {INDEX_FILE} not: {why}"
+  | _            = ok_answer "remembered {file} (and its {INDEX_FILE} line)\n"
+
+-- Print the answer (an error on stderr), then set the status.
+finish : Answer -> Effect () Never AppEnv
+finish a =
+  code = a.code
+  shown =
+    | a.error = warn a.text
+    | _       = say a.text
+  shown.flat_map (move \_ -> exit_with code)
+
+-- The program, from where it runs and its arguments (the program's name left out).
+pub program : Place -> Vec String -> Effect () Never AppEnv
+program place args =
+  | parse_args (&args) is Err why = finish (Answer {
+    text = "vmem: {why}\n{USAGE}\n",
+    error = true,
+    code = 2,
+  })
+  | parse_args (&args) is Ok cli  =
+    dir = memory_dir (&place) (cli.dir.clone ()) (&place.cwd)
+    commanded place cli.command cli.dir dir
+
+commanded : Place -> Command -> Option String -> String -> Effect () Never AppEnv
+commanded place command flag dir =
+  | command is Command::Run tool           = (run_tool dir tool).flat_map (move \a -> finish a)
+  | command is Command::RememberStdin a    = read_all ().flat_map (move \body -> (run_tool dir (Tool::Remember (Asked {
+    body,
+    ...a
+  }))).flat_map (move \answer -> finish answer))
+  | command is Command::Hook k min         = read_all ().flat_map (move \text -> hooked place flag text k min)
+  | command is Command::Mcp                = (serve dir).flat_map (move \_ -> exit_with 0)
+  | command is Command::Where              = finish (ok_answer "{dir}\n")
+  | command is Command::Help               = finish (ok_answer "{USAGE}\n")
+  | _                                      = finish (ok_answer "vmem {VERSION}\n")
+
+-- The hook: the directory of the session's cwd (unless --dir or VMEM_DIR say
+-- otherwise). It always exits 0; with nothing to add it prints nothing.
+hooked : Place -> Option String -> String -> usize -> u32 -> Effect () Never AppEnv
+hooked place flag text k min =
+  | crate::hook::payload (&text) is Some (prompt, cwd) =
+    at =
+      | cwd.is_empty () = place.cwd.clone ()
+      | _               = cwd
+    dir = memory_dir (&place) flag (&at)
+    (loaded (dir.clone ())).flat_map (move \r -> hook_out r prompt k min dir)
+  | _                                                  = exit_with 0
+
+hook_out : Result Store String -> String -> usize -> u32 -> String -> Effect () Never AppEnv
+hook_out r prompt k min dir =
+  said =
+    | r is Ok s = crate::hook::answer (&s) (&prompt) k min (&dir)
+    | _         = None
+  | said is Some out = (say "{out}\n").flat_map (move \_ -> exit_with 0)
+  | _                = exit_with 0
+
+-- The MCP server: `step`, repeated while stdin is open.
+pub serve : String -> Effect u64 Never AppEnv
+serve dir = Effect::repeat (move \-> step (dir.clone ())) ((Schedule::forever ()).while_input (\more -> *more))
+
+step : String -> Effect bool Never AppEnv
+step dir = read_line ().flat_map (move \l -> stepped dir l)
+
+stepped : String -> Option String -> Effect bool Never AppEnv
+stepped dir l =
+  | l is Some line =
+    in_ = incoming (&line)
+    | in_ is Incoming::Ready out     = (say "{out}\n").map (\_ -> true)
+    | in_ is Incoming::Call id tool  = (run_tool dir tool).flat_map (move \a -> (say "{called id (&a)}\n").map (\_ -> true))
+    | _                              = succeed true
+  | _              = succeed false
+
+-- In-memory capabilities.
+
+@cfg test
+import std::collections::{BTreeMap, VecDeque}
 
 @cfg test
 import std::sync::{Arc, Mutex, PoisonError}
@@ -74,7 +182,7 @@ import std::sync::{Arc, Mutex, PoisonError}
 import id_effect::{Layer, run_test, sync}
 
 @cfg test
-import crate::ports::{Exiting, Printer, env}
+import crate::ports::{Exiting, Printer, Reading, Storing, Ticking, env}
 
 @cfg test
 data Recorder
@@ -105,58 +213,267 @@ store cell code =
   *held := Some code
   ()
 
--- What a run printed and the status it set.
+-- Stdin as a script of lines.
+@cfg test
+data Script
+  lines (Arc (Mutex (VecDeque String)))
+
+@cfg test
+instance Reading Script
+  line : &Self -> Effect (Option String) Never
+  line it =
+    kept = Arc::clone $ &it.lines
+    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).pop_front ()
+  all : &Self -> Effect String Never
+  all it =
+    kept = Arc::clone $ &it.lines
+    sync $ move \-> drained (&kept)
+
+@cfg test
+drained : &Mutex (VecDeque String) -> String
+drained cell =
+  mut held = cell.lock ().unwrap_or_else PoisonError::into_inner
+  (held.drain (..)).collect ()
+
+-- A directory tree as path -> text; `broken` makes replace fail.
+@cfg test
+data MemDisk
+  files  (Arc (Mutex (BTreeMap String String)))
+  broken bool
+
+@cfg test
+under : &str -> &str -> &str -> (String, String)
+under prefix path text = (((path.get (prefix.len ()..path.len ())).unwrap_or "").to_string (), text.to_string ())
+
+@cfg test
+listed_in : &BTreeMap String String -> &str -> Result (Vec (String, String)) String
+listed_in files dir =
+  prefix = "{dir}/"
+  inside = ((files.iter ().filter (\f -> f.0.starts_with (&prefix))).map (\f -> under (&prefix) f.0 f.1)).collect () : Vec (String, String)
+  | inside.is_empty () = Err "{dir}: no such directory"
+  | _                  = Ok ((inside.into_iter ().filter (\f -> !f.0.contains '/' && f.0.ends_with ".md")).collect ())
+
+@cfg test
+created_in : &Mutex (BTreeMap String String) -> String -> String -> Result () String
+created_in cell path text =
+  mut held = cell.lock ().unwrap_or_else PoisonError::into_inner
+  | held.contains_key (&path) || held.keys ().any (\k -> k.starts_with (&"{path}/")) = Err "{path} exists"
+  | _                         =
+    held.insert path text
+    Ok (())
+
+@cfg test
+replaced_in : &Mutex (BTreeMap String String) -> String -> String -> bool -> Result () String
+replaced_in cell path text broken =
+  mut held = cell.lock ().unwrap_or_else PoisonError::into_inner
+  | broken = Err ("disk full".to_string ())
+  | _      =
+    held.insert path text
+    Ok (())
+
+@cfg test
+instance Storing MemDisk
+  listing : &Self -> String -> Effect (Result (Vec (String, String)) String) Never
+  listing it dir =
+    kept = Arc::clone $ &it.files
+    sync $ move \-> listed_in (&kept.lock ().unwrap_or_else PoisonError::into_inner) (&dir)
+  create : &Self -> String -> String -> Effect (Result () String) Never
+  create it path text =
+    kept = Arc::clone $ &it.files
+    sync $ move \-> created_in (&kept) path text
+  replace : &Self -> String -> String -> Effect (Result () String) Never
+  replace it path text =
+    kept   = Arc::clone $ &it.files
+    broken = it.broken
+    sync $ move \-> replaced_in (&kept) path text broken
+
+@cfg test
+data Fixed = Fixed
+
+@cfg test
+instance Ticking Fixed
+  millis : &Self -> Effect u64 Never
+  millis it = sync $ move \-> 1795048500917
+
+-- What a run printed, the status it set, and the files after it.
 @derive Debug Clone PartialEq Eq
 @cfg test
 data Ran
-  out  String
-  err  String
-  code (Option u8)
+  out   String
+  err   String
+  code  (Option u8)
+  files (BTreeMap String String)
 
 @cfg test
-ran : &[&str] -> Ran
-ran args =
-  out  = Arc::new $ Mutex::new $ String::new ()
-  err  = Arc::new $ Mutex::new $ String::new ()
-  code = Arc::new $ Mutex::new None
-  printed = Stdout {
+test_place : Place
+test_place = Place {
+  home = "/h".to_string (),
+  cwd = "/w".to_string (),
+  config = None,
+  dir = Some ("/m".to_string ()),
+}
+
+@cfg test
+fixture : BTreeMap String String
+fixture =
+  mut files = BTreeMap::new () : BTreeMap String String
+  files.insert ("/m/MEMORY.md".to_string ()) ("- [Muninn first](muninn-first.md) — deploy to muninn first\n".to_string ())
+  files.insert ("/m/muninn-first.md".to_string ()) ("---\nname: muninn-first\ndescription: deploy to muninn before drakkar\nmetadata:\n  type: feedback\n---\n\nmuninn is the test host, see [[no-root]].".to_string ())
+  files.insert ("/m/no-root.md".to_string ()) ("---\nname: no-root\ndescription: no root on hosts\nmetadata:\n  type: feedback\n---\n\nNever sudo.".to_string ())
+  files.insert ("/m/sub/deep.md".to_string ()) ("not listed".to_string ())
+  files
+
+@cfg test
+ran_on : BTreeMap String String -> bool -> &[&str] -> &[&str] -> Ran
+ran_on start broken args input =
+  out   = Arc::new $ Mutex::new $ String::new ()
+  err   = Arc::new $ Mutex::new $ String::new ()
+  code  = Arc::new $ Mutex::new None
+  files = Arc::new $ Mutex::new start
+  lines = Arc::new $ Mutex::new $ (input.iter ().map (\l -> l.to_string ())).collect ()
+  e = env (Stdout {
     inner = Arc::new (Recorder {
       text = Arc::clone $ &out,
     }),
-  }
-  warned = Stderr {
+  }) (Stderr {
     inner = Arc::new (Recorder {
       text = Arc::clone $ &err,
     }),
-  }
-  status = Exit {
+  }) (Exit {
     inner = Arc::new (StatusRecorder {
       code = Arc::clone $ &code,
     }),
-  }
-  layer = Layer::succeed $ env printed warned status
-  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer layer
+  }) (Stdin {
+    inner = Arc::new (Script {
+      lines,
+    }),
+  }) (Disk {
+    inner = Arc::new (MemDisk {
+      files = Arc::clone $ &files,
+      broken,
+    }),
+  }) (Clock {
+    inner = Arc::new Fixed,
+  })
+  _exit = run_test $ (program (test_place ()) ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer (Layer::succeed e)
   Ran {
     out = (out.lock ().unwrap_or_else PoisonError::into_inner).clone (),
     err = (err.lock ().unwrap_or_else PoisonError::into_inner).clone (),
     code = *(code.lock ().unwrap_or_else PoisonError::into_inner),
+    files = (files.lock ().unwrap_or_else PoisonError::into_inner).clone (),
   }
 
-test "a greeting on stdout, exit 0"
-  r = ran (&["ada"])
-  assert_eq! \-> r.out \-> "hello, ada\n"
-  assert_eq! \-> r.err \-> ""
+@cfg test
+ran : &[&str] -> &[&str] -> Ran
+ran args input = ran_on (fixture ()) false args input
+
+test "recall prints the hits and the linked memories, exit 0"
+  r = ran (&["recall", "deploy", "drakkar"]) (&[])
+  assert! \-> r.out.starts_with "1 of 2 memories for \"deploy drakkar\" in /m\nmuninn-first [feedback]: deploy to muninn before drakkar\n" \-> "{r.out}"
+  assert! \-> r.out.ends_with "linked: no-root: no root on hosts\n" \-> "{r.out}"
   assert_eq! \-> r.code \-> Some 0
 
-test "help and version print and exit 0"
-  help = ran (&["--help"])
-  assert! \-> help.out.starts_with "usage: vmem" \-> "{help.out}"
-  assert_eq! \-> help.code \-> Some 0
-  version = ran (&["--version"])
-  assert_eq! \-> version.out \-> format! \-> "vmem {VERSION}\n"
+test "lint: findings exit 1; a missing directory exits 2 on stderr"
+  r = ran (&["lint"]) (&[])
+  assert_eq! \-> r.out \-> "unlisted no-root.md: not in MEMORY.md\n1 findings in 2 memories\n"
+  assert_eq! \-> r.code \-> Some 1
+  gone = ran (&["lint", "--dir", "/nowhere"]) (&[])
+  assert_eq! \-> gone.err \-> "vmem: /nowhere: no such directory\n"
+  assert_eq! \-> gone.code \-> Some 2
 
-test "a bad command line exits 2 with the usage on stderr"
-  r = ran (&["--loud"])
-  assert_eq! \-> r.out \-> ""
-  assert! \-> r.err.starts_with "vmem: no option named --loud\nusage:" \-> "{r.err}"
-  assert_eq! \-> r.code \-> Some 2
+test "remember writes the file and its MEMORY.md line; a taken name is refused"
+  r = ran (&["remember", "--name", "small-commits", "--description", "one change per commit", "--type", "feedback"]) (&["One change.\n", "Why: review.\n"])
+  assert_eq! \-> r.out \-> "remembered small-commits.md (and its MEMORY.md line)\n"
+  assert_eq! \-> r.code \-> Some 0
+  text = r.files.get "/m/small-commits.md"
+  assert_eq! \-> text.map (\t -> t.as_str ()) \-> Some "---\nname: small-commits\ndescription: \"one change per commit\"\nmetadata:\n  node_type: memory\n  type: feedback\n  modified: 2026-11-19T00:35:00.917Z\n---\n\nOne change.\nWhy: review.\n"
+  index = (r.files.get "/m/MEMORY.md").cloned ().unwrap_or_default ()
+  assert! \-> index.ends_with "\n- [Small commits](small-commits.md) — one change per commit\n" \-> "{index}"
+  again = ran (&["remember", "--name", "no-root", "--description", "d", "--type", "user"]) (&["body"])
+  assert! \-> again.err.contains "a memory named no-root exists" \-> "{again.err}"
+  assert_eq! \-> again.code \-> Some 2
+
+test "remember: the file exists, MEMORY.md cannot be written, the directory is missing"
+  asked = ["remember", "--name", "fresh", "--description", "d", "--type", "user"]
+  broken = ran_on (fixture ()) true (&asked) (&["body"])
+  assert_eq! \-> broken.err \-> "vmem: fresh.md written, but MEMORY.md not: disk full\n"
+  assert! \-> broken.files.contains_key "/m/fresh.md"
+  mut taken = fixture ()
+  taken.insert ("/m/fresh.md/inside".to_string ()) ("x".to_string ())
+  clash = ran_on taken false (&asked) (&["body"])
+  assert_eq! \-> clash.err \-> "vmem: /m/fresh.md exists\n"
+  missing = ran (&["remember", "--dir", "/none", "--name", "x", "--description", "d", "--type", "user"]) (&["b"])
+  assert_eq! \-> missing.err \-> "vmem: /none: no such directory\n"
+  bad = ran (&["remember", "--name", "x", "--description", "d", "--type", "nope"]) (&["b"])
+  assert_eq! \-> bad.code \-> Some 2
+
+test "the hook: matching memories as additionalContext, else nothing, always exit 0"
+  r = ran (&["hook", "user-prompt-submit", "--min", "0"]) (&["{{\"prompt\":\"deploy to muninn or drakkar?\",\"cwd\":\"/w\"}}"])
+  assert! \-> r.out.contains "\"hookEventName\":\"UserPromptSubmit\"" && r.out.contains "muninn-first [feedback]" \-> "{r.out}"
+  assert_eq! \-> r.code \-> Some 0
+  quiet = ran (&["hook", "user-prompt-submit", "--min", "0"]) (&["{{\"prompt\":\"weather\"}}"])
+  assert_eq! \-> quiet.out \-> ""
+  assert_eq! \-> quiet.code \-> Some 0
+  junk = ran (&["hook", "user-prompt-submit", "--min", "0"]) (&["nope"])
+  assert_eq! \-> (junk.out, junk.code) \-> (String::new (), Some 0)
+  mut far = fixture ()
+  far.insert ("/h/.claude/projects/-s/memory/a.md".to_string ()) ("---\nname: a\ndescription: deploy muninn drakkar\ntype: user\n---\nx".to_string ())
+  out = run_hook far "{{\"prompt\":\"deploy muninn drakkar\",\"cwd\":\"/s\"}}"
+  assert! \-> out.contains "in /h/.claude/projects/-s/memory" \-> "{out}"
+  none = run_hook (fixture ()) "{{\"prompt\":\"deploy muninn drakkar\",\"cwd\":\"/s\"}}"
+  assert_eq! \-> none \-> ""
+
+-- The hook with no --dir and no VMEM_DIR: the payload's cwd picks the directory.
+@cfg test
+run_hook : BTreeMap String String -> &str -> String
+run_hook files line =
+  out = Arc::new $ Mutex::new $ String::new ()
+  e = env (Stdout {
+    inner = Arc::new (Recorder {
+      text = Arc::clone $ &out,
+    }),
+  }) (Stderr {
+    inner = Arc::new (Recorder {
+      text = Arc::new $ Mutex::new $ String::new (),
+    }),
+  }) (Exit {
+    inner = Arc::new (StatusRecorder {
+      code = Arc::new $ Mutex::new None,
+    }),
+  }) (Stdin {
+    inner = Arc::new (Script {
+      lines = Arc::new $ Mutex::new $ [line.to_string ()].into_iter ().collect (),
+    }),
+  }) (Disk {
+    inner = Arc::new (MemDisk {
+      files = Arc::new $ Mutex::new files,
+      broken = false,
+    }),
+  }) (Clock {
+    inner = Arc::new Fixed,
+  })
+  home = Place {
+    dir = None,
+    ...test_place ()
+  }
+  _exit = run_test $ (program home (["hook".to_string (), "user-prompt-submit".to_string (), "--min".to_string (), "0".to_string ()].to_vec ())).provide_layer (Layer::succeed e)
+  (out.lock ().unwrap_or_else PoisonError::into_inner).clone ()
+
+test "mcp: initialize, tools/list, a recall and a remember, then stdin ends"
+  r = ran (&["mcp"]) (&["{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}}\n", "\n", "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"recall\",\"arguments\":{{\"query\":\"sudo\"}}}}}}\n", "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"remember\",\"arguments\":{{\"name\":\"n\",\"description\":\"d\",\"type\":\"user\",\"body\":\"b\"}}}}}}\n"])
+  lines = (r.out.lines ().map (\l -> (serde_json::from_str l).expect "json")).collect () : Vec serde_json::Value
+  assert_eq! \-> lines.len () \-> 3
+  assert_eq! \-> lines[0]["result"]["serverInfo"]["name"] \-> "vmem"
+  hit = (lines[1]["result"]["content"][0]["text"].as_str ()).unwrap_or ""
+  assert! \-> hit.contains "no-root [feedback]" \-> "{hit}"
+  assert_eq! \-> lines[2]["result"]["isError"] \-> false
+  assert! \-> r.files.contains_key "/m/n.md"
+  assert_eq! \-> r.code \-> Some 0
+
+test "dir, help, version, and a bad command line"
+  assert_eq! \-> (ran (&["dir"]) (&[])).out \-> "/m\n"
+  assert! \-> (ran (&["--help"]) (&[])).out.starts_with "usage: vmem"
+  assert_eq! \-> (ran (&["--version"]) (&[])).out \-> format! \-> "vmem {VERSION}\n"
+  bad = ran (&["--loud"]) (&[])
+  assert! \-> bad.err.starts_with "vmem: no option named --loud\nusage:" \-> "{bad.err}"
+  assert_eq! \-> bad.code \-> Some 2

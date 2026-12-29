@@ -1,0 +1,153 @@
+-- `remember` (pure): a new memory's file, in Claude Code's format, and its
+-- MEMORY.md line. A name that is taken is refused: the existing file is to be
+-- updated instead, so one fact keeps one file.
+
+import crate::memory::{Store, named}
+
+pub const KINDS : &[&str] = &["user", "feedback", "project", "reference"]
+
+@derive Debug Clone PartialEq Eq
+pub data Asked
+  pub name        String
+  pub description String
+  pub kind        String
+  pub body        String
+  -- MEMORY.md's link text; the name in words when absent.
+  pub title       (Option String)
+
+-- What to write: the new file, and MEMORY.md whole.
+@derive Debug Clone PartialEq Eq
+pub data Writes
+  pub file  String
+  pub text  String
+  pub index String
+
+-- A name is a file name: lower case letters, digits and dashes.
+slug_ok : &str -> bool
+slug_ok name = !name.is_empty () && name.len () <= 80 && !name.starts_with '-' && name.chars ().all (\c -> c.is_ascii_lowercase () || c.is_ascii_digit () || c == '-')
+
+-- `small-commits` to "Small commits".
+pub worded : &str -> String
+worded name =
+  spaced = name.replace '-' " "
+  mut cs = spaced.chars ()
+  | cs.next () is Some first = "{first.to_uppercase ()}{cs.as_str ()}"
+  | _                        = spaced
+
+-- Milliseconds since 1970 to `2026-12-30T08:15:00.123Z`.
+pub iso_of : u64 -> String
+iso_of millis =
+  ms   = millis % 1000
+  secs = millis / 1000
+  days = unwrapped (i64::try_from (secs / 86400))
+  rem  = secs % 86400
+  -- Howard Hinnant's civil_from_days.
+  z    = days + 719468
+  era  = z.div_euclid 146097
+  doe  = z - era * 146097
+  yoe  = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  doy  = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp   = (5 * doy + 2) / 153
+  d    = doy - (153 * mp + 2) / 5 + 1
+  m    =
+    | mp < 10 = mp + 3
+    | _       = mp - 9
+  y    =
+    | m <= 2 = yoe + era * 400 + 1
+    | _      = yoe + era * 400
+  hh = rem / 3600
+  mi = rem % 3600 / 60
+  ss = rem % 60
+  "{y:04}-{m:02}-{d:02}T{hh:02}:{mi:02}:{ss:02}.{ms:03}Z"
+
+unwrapped : Result i64 std::num::TryFromIntError -> i64
+unwrapped r = r.unwrap_or 0
+
+-- The file's text: the frontmatter as Claude Code writes it, then the body.
+pub file_text : &Asked -> &str -> String
+file_text a now =
+  quoted = (serde_json::to_string (&a.description)).unwrap_or_default ()
+  body   = a.body.trim_end ()
+  "---\nname: {a.name}\ndescription: {quoted}\nmetadata:\n  node_type: memory\n  type: {a.kind}\n  modified: {now}\n---\n\n{body}\n"
+
+-- MEMORY.md with the new memory's line at the end.
+pub index_with : &str -> &Asked -> String
+index_with index a =
+  title = ((a.title.clone ()).filter (\t -> !t.trim ().is_empty ())).unwrap_or_else (\-> worded (&a.name))
+  line  = "- [{title.trim ()}]({a.name}.md) — {a.description.trim ()}\n"
+  | index.is_empty ()        = line
+  | index.ends_with '\n'     = "{index}{line}"
+  | _                        = "{index}\n{line}"
+
+-- The writes for a new memory, or why there are none.
+pub decided : &Store -> &Asked -> &str -> Result Writes String
+decided store a now =
+  file = "{a.name}.md"
+  | !slug_ok (&a.name)                                              = Err "name {a.name:?} is not a file name: lower case letters, digits and dashes"
+  | a.description.trim ().is_empty () || a.description.contains '\n' = Err ("description must be one line, not empty".to_string ())
+  | !KINDS.contains (&a.kind.as_str ())                              = Err "type {a.kind:?} is none of user, feedback, project, reference"
+  | a.body.trim ().is_empty ()                                       = Err ("body is empty".to_string ())
+  | named store (&a.name) is Some m                                  = Err "a memory named {a.name} exists ({m.file}): update that file instead of adding another"
+  | _                                                                = Ok (Writes {
+    text = file_text a now,
+    index = index_with (&store.index) a,
+    file,
+  })
+
+@cfg test
+asked : &str -> Asked
+asked name = Asked {
+  name = name.to_string (),
+  description = "Tom wants \"small\" commits".to_string (),
+  kind = "feedback".to_string (),
+  body = "One change per commit.\n\n".to_string (),
+  title = None,
+}
+
+test "the file in Claude Code's format, and the index line"
+  s = crate::memory::store_of $ [("MEMORY.md".to_string (), "# Memory\n- [A](a.md) — a".to_string ())].to_vec ()
+  w = (decided (&s) (&asked "small-commits") "2026-12-30T00:00:00.000Z").expect "writes"
+  assert_eq! \-> w.file \-> "small-commits.md"
+  expected = "---\nname: small-commits\ndescription: \"Tom wants \\\"small\\\" commits\"\nmetadata:\n  node_type: memory\n  type: feedback\n  modified: 2026-12-30T00:00:00.000Z\n---\n\nOne change per commit.\n"
+  assert_eq! \-> w.text \-> expected
+  index = "# Memory\n- [A](a.md) — a\n- [Small commits](small-commits.md) — Tom wants \"small\" commits\n"
+  assert_eq! \-> w.index \-> index
+  back = crate::memory::parse (&w.file) (&w.text)
+  assert! \-> back.name == "small-commits" && back.kind == "feedback" && back.description == "Tom wants \"small\" commits"
+
+test "the index line: a given title, an empty index, one ending in a newline"
+  titled = Asked {
+    title = Some ("Commits".to_string ()),
+    ...asked "c"
+  }
+  assert_eq! \-> index_with "" (&titled) \-> "- [Commits](c.md) — Tom wants \"small\" commits\n"
+  assert_eq! \-> index_with "x\n" (&asked "c") \-> "x\n- [C](c.md) — Tom wants \"small\" commits\n"
+  assert_eq! \-> worded "" \-> ""
+
+test "refused: a taken name, a bad name, type, description or body"
+  s = crate::memory::store_of $ [("taken.md".to_string (), "---\nname: taken\n---\nx".to_string ())].to_vec ()
+  taken = decided (&s) (&asked "taken") "t"
+  assert! \-> (taken.clone ()).is_err_and (\e -> e.contains "update that file") \-> "{taken:?}"
+  assert! \-> (decided (&s) (&asked "Bad Name") "t").is_err ()
+  assert! \-> (decided (&s) (&asked "-x") "t").is_err ()
+  kind = Asked {
+    kind = "fact".to_string (),
+    ...asked "k"
+  }
+  assert! \-> (decided (&s) (&kind) "t").is_err_and (\e -> e.contains "none of")
+  two = Asked {
+    description = "a\nb".to_string (),
+    ...asked "d"
+  }
+  assert! \-> (decided (&s) (&two) "t").is_err ()
+  empty = Asked {
+    body = " ".to_string (),
+    ...asked "e"
+  }
+  assert! \-> (decided (&s) (&empty) "t").is_err_and (\e -> e == "body is empty")
+
+test "timestamps in UTC"
+  assert_eq! \-> iso_of 0 \-> "1970-01-01T00:00:00.000Z"
+  assert_eq! \-> iso_of 1795048500917 \-> "2026-11-19T00:35:00.917Z"
+  assert_eq! \-> iso_of 951782400000 \-> "2000-02-29T00:00:00.000Z"
+  assert_eq! \-> unwrapped (i64::try_from u64::MAX) \-> 0

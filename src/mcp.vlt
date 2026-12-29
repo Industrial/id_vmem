@@ -1,0 +1,120 @@
+-- The MCP wire over stdio (pure): JSON-RPC 2.0, one message per line. A line
+-- in is either nothing to answer (a notification, a blank line), an answer
+-- ready now (initialize, ping, tools/list, any error), or a tool call for
+-- app.vlt to run; `called` then turns the tool's answer into the reply.
+
+import serde_json::{Map, Value}
+
+import crate::cli::Tool
+import crate::tools::{Answer, definitions, tool_of}
+
+pub const PROTOCOL : &str = "2025-06-18"
+
+pub const MAX_MESSAGE_BYTES : usize = 4194304
+
+pub const INSTRUCTIONS : &str = "vmem holds this project's memory: one fact per markdown file, indexed by MEMORY.md. recall (a query) before relying on what you remember about the owner's rules, hosts, decisions or past incidents; it answers the few memories that match, not the whole index. remember (name, description, type, body) saves a new fact (a taken name is refused: edit that file). lint checks links, duplicates and the index."
+
+@derive Debug Clone PartialEq
+pub data Incoming
+  = Quiet
+  | Ready String
+  | Call Value Tool
+
+pair : &str -> Value -> (String, Value)
+pair k v = (k.to_string (), v)
+
+object_of : Vec (String, Value) -> Value
+object_of pairs = Value::Object (pairs.into_iter ().collect () : Map String Value)
+
+reply : Value -> Value -> String
+reply id result = (object_of $ [pair "jsonrpc" (Value::from "2.0"), pair "id" id, pair "result" result].to_vec ()).to_string ()
+
+failure : Value -> i64 -> String -> String
+failure id code message =
+  err = object_of $ [pair "code" (Value::from code), pair "message" $ Value::from message].to_vec ()
+  (object_of $ [pair "jsonrpc" (Value::from "2.0"), pair "id" id, pair "error" err].to_vec ()).to_string ()
+
+initialized : &Value -> Value
+initialized params =
+  version = (((params.get "protocolVersion").and_then (\v -> v.as_str ())).unwrap_or PROTOCOL).to_string ()
+  info    = object_of $ [pair "name" (Value::from "vmem"), pair "version" $ Value::from $ env! \-> "CARGO_PKG_VERSION"].to_vec ()
+  tools   = object_of $ [pair "listChanged" (Value::Bool false)].to_vec ()
+  caps    = object_of $ [pair "tools" tools].to_vec ()
+  object_of $ [pair "protocolVersion" (Value::from version), pair "capabilities" caps, pair "serverInfo" info, pair "instructions" $ Value::from INSTRUCTIONS].to_vec ()
+
+-- The reply to a tools/call, from the tool's answer: plain text content.
+pub called : Value -> &Answer -> String
+called id answer =
+  text = object_of $ [pair "type" (Value::from "text"), pair "text" $ Value::from (answer.text.clone ())].to_vec ()
+  reply id $ object_of $ [pair "content" (Value::Array $ [text].to_vec ()), pair "isError" $ Value::Bool answer.error].to_vec ()
+
+-- A tool call that cannot run is an error result the agent reads, not a protocol error.
+refused : Value -> String -> String
+refused id why = called id (&crate::tools::err_answer why)
+
+request : Value -> &str -> &Value -> Incoming
+request id method params =
+  | method == "initialize" = Incoming::Ready (reply id $ initialized params)
+  | method == "ping"       = Incoming::Ready (reply id $ Value::Object $ Map::new ())
+  | method == "tools/list" = Incoming::Ready (reply id $ object_of $ [pair "tools" (Value::Array $ definitions ())].to_vec ())
+  | method == "tools/call" =
+    | ((params.get "name").and_then (\v -> v.as_str ())) is Some name =
+      empty = Value::Object $ Map::new ()
+      args  = (params.get "arguments").unwrap_or (&empty)
+      | tool_of name args is Ok tool = Incoming::Call id tool
+      | tool_of name args is Err why = Incoming::Ready (refused id why)
+    | _                                                               = Incoming::Ready (failure id (-32602) ("tools/call needs a name".to_string ()))
+  | _                      = Incoming::Ready (failure id (-32601) "method not found: {method}")
+
+-- One incoming line.
+pub incoming : &str -> Incoming
+incoming line =
+  text = line.trim ()
+  | text.is_empty ()                = Incoming::Quiet
+  | text.len () > MAX_MESSAGE_BYTES = Incoming::Ready (failure Value::Null (-32600) ("message too large".to_string ()))
+  | _                               =
+    parsed = serde_json::from_str text : Result Value serde_json::Error
+    | parsed is Err e  = Incoming::Ready (failure Value::Null (-32700) "parse error: {e}")
+    | parsed is Ok msg =
+      method = (((msg.get "method").and_then (\m -> m.as_str ())).unwrap_or "").to_string ()
+      null   = Value::Null
+      params = (msg.get "params").unwrap_or (&null)
+      | method.is_empty ()      = Incoming::Quiet
+      | msg.get "id" is Some id = request (id.clone ()) (&method) params
+      | _                       = Incoming::Quiet
+
+@cfg test
+ready : Incoming -> Value
+ready i =
+  | i is Incoming::Ready line = (serde_json::from_str (&line)).expect "json"
+  | _                         = Value::Null
+
+test "initialize echoes the protocol and offers tools; notifications get no answer"
+  v = ready $ incoming "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-03-26\"}}}}"
+  assert_eq! \-> v["id"] \-> 1
+  assert_eq! \-> v["result"]["protocolVersion"] \-> "2025-03-26"
+  assert_eq! \-> v["result"]["serverInfo"]["name"] \-> "vmem"
+  assert_eq! \-> incoming "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}" \-> Incoming::Quiet
+  assert_eq! \-> incoming "{{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{{}}}}" \-> Incoming::Quiet
+  assert_eq! \-> incoming "  " \-> Incoming::Quiet
+
+test "tools/list, ping, and a tool call to run"
+  v = ready $ incoming "{{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"tools/list\"}}"
+  assert_eq! \-> (v["result"]["tools"].as_array ().map (\t -> t.len ())) \-> Some 3
+  pong = ready $ incoming "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}}"
+  assert_eq! \-> pong["result"] \-> Value::Object $ Map::new ()
+  call = incoming "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"lint\"}}}}"
+  assert_eq! \-> call \-> Incoming::Call (Value::from 3) Tool::Lint
+  out = (serde_json::from_str (&called (Value::from 3) (&crate::tools::ok_answer ("hi".to_string ())))).expect "json" : Value
+  assert_eq! \-> out["result"]["content"][0]["text"] \-> "hi"
+  assert_eq! \-> out["result"]["isError"] \-> false
+
+test "bad input: parse error, unknown method, a call without a name, an unknown tool, too large"
+  assert_eq! \-> (ready $ incoming "{{nope")["error"]["code"] \-> -32700
+  assert_eq! \-> (ready $ incoming "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}}")["error"]["code"] \-> -32601
+  assert_eq! \-> (ready $ incoming "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{}}}}")["error"]["code"] \-> -32602
+  unknown = ready $ incoming "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"fly\"}}}}"
+  assert_eq! \-> unknown["result"]["isError"] \-> true
+  big = "x".repeat (MAX_MESSAGE_BYTES + 1)
+  assert_eq! \-> (ready $ incoming (&big))["error"]["code"] \-> -32600
+  assert_eq! \-> ready Incoming::Quiet \-> Value::Null

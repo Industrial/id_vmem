@@ -1,11 +1,12 @@
--- The real capabilities: stdout, stderr and the exit status. Plus the program
--- edge: one layer that provides them, and `start`, which runs the program and
--- returns the status it set.
+-- The real capabilities: stdout, stderr, stdin, the exit status, the memory
+-- directory and the clock. Plus the program edge: one layer that provides
+-- them, and `start`, which runs the program and returns the status it set.
 --
 -- This is the only file that touches the machine. Its tests run against the
--- real machine; the program is tested on in-memory capabilities in `app.vlt`.
+-- real machine, in a temporary directory; the program is tested on in-memory
+-- capabilities in `app.vlt`.
 
-import std::io::Write
+import std::io::{BufRead, Write}
 import std::process::ExitCode
 import std::sync::Arc
 import std::sync::atomic::{AtomicU8, Ordering}
@@ -13,7 +14,8 @@ import std::sync::atomic::{AtomicU8, Ordering}
 import id_effect::{Effect, Layer, Never, sync}
 
 import crate::app::program
-import crate::ports::{AppEnv, Exit, Exiting, Printer, Stderr, Stdout, env}
+import crate::cli::Place
+import crate::ports::{AppEnv, Clock, Disk, Exit, Exiting, Printer, Reading, Stderr, Stdin, Storing, Stdout, Ticking, env}
 
 -- A program that dies (a panic) never sets a status: it exits with this.
 pub const DIED : u8 = 101
@@ -48,6 +50,70 @@ instance Exiting LiveExit
     kept = Arc::clone $ &it.code
     sync $ move \-> kept.store code Ordering::SeqCst
 
+data LiveStdin = LiveStdin
+
+instance Reading LiveStdin
+  line : &Self -> Effect (Option String) Never
+  line it = sync $ move \-> line_of (std::io::stdin ().lock ())
+  all : &Self -> Effect String Never
+  all it = sync $ move \-> (std::io::read_to_string (std::io::stdin ())).unwrap_or_default ()
+
+-- One line with its newline; None at the end (or on an error, which ends it too).
+line_of : given <R: BufRead> R -> Option String
+line_of source =
+  mut source = source
+  mut line   = String::new ()
+  | source.read_line (&mut line) is Ok n && n > 0 = Some line
+  | _                                              = None
+
+data LiveDisk = LiveDisk
+
+instance Storing LiveDisk
+  listing : &Self -> String -> Effect (Result (Vec (String, String)) String) Never
+  listing it dir = sync $ move \-> listed (&dir)
+  create : &Self -> String -> String -> Effect (Result () String) Never
+  create it path text = sync $ move \-> created (&path) (&text)
+  replace : &Self -> String -> String -> Effect (Result () String) Never
+  replace it path text = sync $ move \-> replaced (&path) (&text)
+
+-- Every `*.md` file directly in `dir`, with its text (files that are not
+-- UTF-8 are left out).
+listed : &str -> Result (Vec (String, String)) String
+listed dir =
+  entries = ((std::fs::read_dir dir).map_err (\e -> "{dir}: {e}"))?
+  mut out = Vec::new () : Vec (String, String)
+  mut it = entries.flatten ()
+  loop
+    Some entry = it.next () else break
+    name = entry.file_name ().to_string_lossy ().to_string ()
+    | name.ends_with ".md" && (entry.file_type ()).is_ok_and (\t -> t.is_file ()) =
+      | std::fs::read_to_string (entry.path ()) is Ok text = out.push ((name, text))
+  Ok out
+
+-- A new file; an existing one is an error, never overwritten.
+created : &str -> &str -> Result () String
+created path text =
+  at = std::path::Path::new path
+  | at.parent () is Some parent = ((std::fs::create_dir_all parent).map_err (\e -> "{path}: {e}"))?
+  mut file = (((((std::fs::OpenOptions::new ()).write true).create_new true).open path).map_err (\e -> "{path}: {e}"))?
+  (file.write_all (text.as_bytes ())).map_err (\e -> "{path}: {e}")
+
+-- The whole file, through a temporary file renamed over it.
+replaced : &str -> &str -> Result () String
+replaced path text =
+  tmp = "{path}.vmem-{std::process::id ()}.tmp"
+  ((std::fs::write (&tmp) text).map_err (\e -> "{tmp}: {e}"))?
+  (std::fs::rename (&tmp) path).map_err (\e -> "{path}: {e}")
+
+data LiveClock = LiveClock
+
+instance Ticking LiveClock
+  millis : &Self -> Effect u64 Never
+  millis it = sync $ move \-> millis_now ()
+
+millis_now : u64
+millis_now = (((std::time::SystemTime::now ()).duration_since std::time::UNIX_EPOCH).map (\d -> (u64::try_from (d.as_millis ())).unwrap_or u64::MAX)).unwrap_or 0
+
 -- The live environment, its status kept in `code`.
 pub layer : Arc AtomicU8 -> Layer AppEnv Never
 layer code = Layer::succeed $ env (Stdout {
@@ -58,14 +124,32 @@ layer code = Layer::succeed $ env (Stdout {
   inner = Arc::new (LiveExit {
     code,
   }),
+}) (Stdin {
+  inner = Arc::new LiveStdin,
+}) (Disk {
+  inner = Arc::new LiveDisk,
+}) (Clock {
+  inner = Arc::new LiveClock,
 })
+
+env_of : &str -> Option String
+env_of key = (std::env::var key).ok ().filter (\v -> !v.is_empty ())
+
+-- Where this process runs.
+pub here : Place
+here = Place {
+  home = (env_of "HOME").unwrap_or_default (),
+  cwd = ((std::env::current_dir ()).map (\d -> d.to_string_lossy ().to_string ())).unwrap_or_default (),
+  config = env_of "CLAUDE_CONFIG_DIR",
+  dir = env_of "VMEM_DIR",
+}
 
 -- The program, on the live environment, with this process's arguments.
 pub start : ExitCode
 start =
   code = Arc::new $ AtomicU8::new DIED
   args = ((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())
-  _ran = ((program (args.collect ())).provide_layer (layer (Arc::clone $ &code))).block_on ()
+  _ran = ((program (here ()) (args.collect ())).provide_layer (layer (Arc::clone $ &code))).block_on ()
   ExitCode::from $ code.load Ordering::SeqCst
 
 test "the live capabilities print and keep the status"
@@ -80,3 +164,29 @@ test "the live capabilities print and keep the status"
   set = (kept.exit 3).block_on ()
   assert! \-> matches!(set, id_effect::Exit::Success(()))
   assert_eq! \-> code.load Ordering::SeqCst \-> 3
+  assert! \-> (LiveClock.millis ()).block_on ().into_result ().is_ok_and (\ms -> ms > 1700000000000)
+  assert! \-> !here ().home.is_empty ()
+
+test "the live disk: list, create once, replace, in a temporary directory"
+  dir = (std::env::temp_dir ()).join "vmem-live-{std::process::id ()}"
+  (std::fs::remove_dir_all $ &dir).ok ()
+  root = dir.to_string_lossy ().to_string ()
+  assert! \-> (listed (&root)).is_err ()
+  assert_eq! \-> created (&"{root}/a.md") "one" \-> Ok (())
+  assert! \-> (created (&"{root}/a.md") "two").is_err ()
+  (std::fs::create_dir_all $ dir.join "sub.md").ok ()
+  (std::fs::write (dir.join "b.txt") "x").ok ()
+  assert_eq! \-> replaced (&"{root}/MEMORY.md") "idx" \-> Ok (())
+  mut files = (listed (&root)).expect "listed"
+  files.sort ()
+  assert_eq! \-> files \-> [("MEMORY.md".to_string (), "idx".to_string ()), ("a.md".to_string (), "one".to_string ())].to_vec ()
+  assert! \-> (replaced (&"{root}/nowhere/x.md") "x").is_err ()
+  disk = LiveDisk
+  assert! \-> (disk.listing (root.clone ())).block_on ().into_result ().is_ok_and (\r -> r.is_ok ())
+  assert! \-> (disk.create ("{root}/c.md") ("c".to_string ())).block_on ().into_result ().is_ok_and (\r -> r.is_ok ())
+  assert! \-> (disk.replace ("{root}/c.md") ("d".to_string ())).block_on ().into_result ().is_ok_and (\r -> r.is_ok ())
+  (std::fs::remove_dir_all $ &dir).ok ()
+
+test "a line at a time from a reader, None at the end"
+  assert_eq! \-> line_of (std::io::Cursor::new "a\nb") \-> Some ("a\n".to_string ())
+  assert_eq! \-> line_of (std::io::Cursor::new "") \-> None

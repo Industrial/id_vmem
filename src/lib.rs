@@ -1,8 +1,12 @@
-//! id_vmem (binary `vmem`): the id_v* repository template's program.
+//! id_vmem (binary `vmem`): agent memory recalled on demand.
 //!
 //! The source is Voltaic on id_effect:
-//! - `src/cli.vlt`: the command line (pure).
-//! - `src/ports.vlt`: the capabilities: stdout, stderr, the exit status.
+//! - `src/memory.vlt`: one memory file and a directory of them (pure).
+//! - `src/recall.vlt`, `src/lint.vlt`, `src/remember.vlt`: the decisions (pure).
+//! - `src/cli.vlt`, `src/tools.vlt`, `src/mcp.vlt`, `src/hook.vlt`: the command
+//!   line, the tools, the MCP wire and the prompt hook (pure).
+//! - `src/ports.vlt`: the capabilities: stdout, stderr, stdin, the exit status,
+//!   the memory directory and the clock.
 //! - `src/app.vlt`: the program over the capabilities, tested on in-memory ones.
 //! - `src/live.vlt`: the real capabilities and the entry point.
 //!
@@ -31,4 +35,6 @@ macro_rules! voltaic {
     )*};
 }
 
-voltaic!(cli, ports, app, live);
+voltaic!(
+    cli, memory, recall, lint, remember, tools, mcp, hook, ports, app, live
+);

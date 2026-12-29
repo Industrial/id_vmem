@@ -1,0 +1,169 @@
+-- `vmem lint` (pure): what is wrong with a memory directory, one finding per
+-- line, worst first by kind.
+--
+--   dangling     a [[link]] that names no memory
+--   duplicate    two memories with the same description
+--   superseded   a superseded_by that names no memory, points at itself, or
+--                at a memory that is superseded in turn (a chain: point at the end)
+--   unlisted     a memory file MEMORY.md does not list
+--   missing      a MEMORY.md line for a file that is not there
+--   frontmatter  no frontmatter, or no name, description or type
+
+import std::collections::BTreeMap
+
+import crate::memory::{INDEX_FILE, Memory, Store, named}
+
+@derive Debug Clone PartialEq Eq PartialOrd Ord
+pub data Finding
+  pub kind   String
+  pub file   String
+  pub detail String
+
+finding : &str -> &str -> String -> Finding
+finding kind file detail = Finding {
+  kind = kind.to_string (),
+  file = file.to_string (),
+  detail,
+}
+
+pub findings : &Store -> Vec Finding
+findings store =
+  mut out = Vec::new () : Vec Finding
+  out.extend (fronts store)
+  out.extend (dangling store)
+  out.extend (duplicates store)
+  out.extend (chains store)
+  out.extend (unlisted store)
+  out
+
+fronts : &Store -> Vec Finding
+fronts store =
+  mut out = Vec::new () : Vec Finding
+  mut it = store.memories.iter ()
+  loop
+    Some m = it.next () else break
+    | !m.fronted = out.push (finding "frontmatter" (&m.file) ("no frontmatter block".to_string ()))
+    | _          =
+      missing = (([("name", m.name.is_empty ()), ("description", m.description.is_empty ()), ("type", m.kind.is_empty ())].iter ().filter (\p -> p.1)).map (\p -> p.0)).collect () : Vec (&str)
+      gaps = missing.join ", "
+      | !missing.is_empty () = out.push (finding "frontmatter" (&m.file) "no {gaps}")
+  out
+
+dangling : &Store -> Vec Finding
+dangling store =
+  mut out = Vec::new () : Vec Finding
+  mut it = store.memories.iter ()
+  loop
+    Some m = it.next () else break
+    mut links = m.links.iter ()
+    loop
+      Some l = links.next () else break
+      | (named store l).is_none () = out.push (finding "dangling" (&m.file) ("[[{l}]] names no memory"))
+  out
+
+duplicates : &Store -> Vec Finding
+duplicates store =
+  mut seen = BTreeMap::new () : BTreeMap String (Vec String)
+  mut it = (store.memories.iter ().filter (\m -> !m.description.trim ().is_empty ()))
+  loop
+    Some m = it.next () else break
+    ((seen.entry (m.description.trim ().to_lowercase ())).or_default ()).push (m.file.clone ())
+  ((seen.into_values ().filter (\files -> files.len () > 1)).map (\files -> twins (&files))).collect ()
+
+twins : &[String] -> Finding
+twins files =
+  others = ((files.get (1..files.len ())).unwrap_or (&[])).join ", "
+  finding "duplicate" (&files[0]) "same description as {others}"
+
+-- Where following superseded_by from `m` ends, and how many steps it took;
+-- Err for a dangling target or a loop.
+pub chain_end : &Store -> &Memory -> Result (String, usize) String
+chain_end store m =
+  mut at    = m.clone ()
+  mut steps = 0 : usize
+  mut path  = [m.name.clone ()].to_vec ()
+  mut ended = None : Option (Result (String, usize) String)
+  loop
+    | ended.is_some () = break
+    | &at.superseded_by is Some next =
+      | named store next is Some target =
+        trail = path.join " -> "
+        | path.contains (&target.name) = ended := Some (Err "a loop: {trail} -> {target.name}")
+        | _                            =
+          steps += 1
+          path.push (target.name.clone ())
+          at := target
+      | _                               = ended := Some (Err "superseded_by {next} names no memory")
+    | _                              = ended := Some (Ok ((at.name.clone (), steps)))
+  ended.unwrap_or (Err (String::new ()))
+
+chains : &Store -> Vec Finding
+chains store =
+  mut out = Vec::new () : Vec Finding
+  mut it = (store.memories.iter ().filter (\m -> m.superseded_by.is_some ()))
+  loop
+    Some m = it.next () else break
+    | chain_end store m is Err why    = out.push (finding "superseded" (&m.file) why)
+    | chain_end store m is Ok (end, n) =
+      | n > 1 = out.push (finding "superseded" (&m.file) ("a chain of {n}: point superseded_by at {end}"))
+  out
+
+unlisted : &Store -> Vec Finding
+unlisted store =
+  mut out = Vec::new () : Vec Finding
+  | !store.indexed = out.push (finding "missing" INDEX_FILE ("no {INDEX_FILE} in the directory".to_string ()))
+  | _              =
+    mut it = store.memories.iter ()
+    loop
+      Some m = it.next () else break
+      | !store.listed.contains (&m.file) = out.push (finding "unlisted" (&m.file) ("not in {INDEX_FILE}"))
+    mut files = store.listed.iter ()
+    loop
+      Some f = files.next () else break
+      | !(store.memories.iter ().any (\m -> m.file == *f)) = out.push (finding "missing" INDEX_FILE ("lists {f}, which is not there"))
+  out
+
+-- The report: one line per finding, then a summary line.
+pub rendered : &[Finding] -> usize -> String
+rendered found total =
+  mut out = String::new ()
+  mut it = found.iter ()
+  loop
+    Some f = it.next () else break
+    out.push_str (&"{f.kind} {f.file}: {f.detail}\n")
+  | found.is_empty () = out.push_str (&"ok: {total} memories, nothing to fix\n")
+  | _                 = out.push_str (&"{found.len ()} findings in {total} memories\n")
+  out
+
+@cfg test
+file_of : &str -> &str -> (String, String)
+file_of name text = (name.to_string (), text.to_string ())
+
+@cfg test
+front : &str -> &str -> &str -> String
+front name description extra = "---\nname: {name}\ndescription: {description}\nmetadata:\n  type: project\n{extra}---\nbody\n"
+
+test "a clean directory has nothing to fix"
+  s = crate::memory::store_of $ [file_of "a.md" (&front "a" "one" ""), file_of "MEMORY.md" "- [A](a.md) — one"].to_vec ()
+  assert! \-> (findings (&s)).is_empty ()
+  assert_eq! \-> rendered (&findings (&s)) 1 \-> "ok: 1 memories, nothing to fix\n"
+
+test "every kind of finding"
+  files = [file_of "a.md" (&"{front "a" "same" "  superseded_by: b\n"}see [[nowhere]] and [[b]]"), file_of "b.md" (&front "b" "Same" "superseded_by: c\n"), file_of "c.md" (&front "c" "three" ""), file_of "d.md" "loose", file_of "e.md" "---\nname: e\n---\nx", file_of "f.md" (&front "f" "six" "superseded_by: ghost\n"), file_of "g.md" (&front "g" "seven" "superseded_by: h\n"), file_of "h.md" (&front "h" "eight" "superseded_by: g\n"), file_of "MEMORY.md" "- [A](a.md)\n- [B](b.md)\n- [C](c.md)\n- [Gone](gone.md)"].to_vec ()
+  s = crate::memory::store_of files
+  text = rendered (&findings (&s)) (s.memories.len ())
+  assert! \-> text.contains "frontmatter d.md: no frontmatter block\n" \-> "{text}"
+  assert! \-> text.contains "frontmatter e.md: no description, type\n" \-> "{text}"
+  assert! \-> text.contains "dangling a.md: [[nowhere]] names no memory\n" \-> "{text}"
+  assert! \-> text.contains "duplicate a.md: same description as b.md\n" \-> "{text}"
+  assert! \-> text.contains "superseded a.md: a chain of 2: point superseded_by at c\n" \-> "{text}"
+  assert! \-> text.contains "superseded f.md: superseded_by ghost names no memory\n" \-> "{text}"
+  assert! \-> text.contains "superseded g.md: a loop: g -> h -> g\n" \-> "{text}"
+  assert! \-> text.contains "unlisted d.md: not in MEMORY.md\n" \-> "{text}"
+  assert! \-> text.contains "missing MEMORY.md: lists gone.md, which is not there\n" \-> "{text}"
+  assert! \-> text.ends_with "findings in 8 memories\n" \-> "{text}"
+  assert! \-> !text.contains "superseded b.md" \-> "{text}"
+
+test "no MEMORY.md at all"
+  s = crate::memory::store_of $ [file_of "a.md" (&front "a" "one" "")].to_vec ()
+  assert_eq! \-> findings (&s) \-> [finding "missing" "MEMORY.md" ("no MEMORY.md in the directory".to_string ())].to_vec ()

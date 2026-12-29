@@ -1,0 +1,223 @@
+-- One memory file, read without touching anything (pure).
+--
+-- The format is Claude Code's: a frontmatter block between `---` lines with
+-- `name`, `description` and `metadata.type` (the other metadata keys are kept
+-- as they are), then the body. `[[name]]` in the body links another memory.
+-- `valid_from` and `superseded_by` are optional, at the top level or under
+-- `metadata`. MEMORY.md is the index: one `- [Title](file.md) — description`
+-- line per memory.
+
+pub const INDEX_FILE : &str = "MEMORY.md"
+
+@derive Debug Clone PartialEq Eq
+pub data Memory
+  -- The file name in the directory, e.g. `small-commits.md`.
+  pub file          String
+  pub name          String
+  pub description   String
+  -- metadata.type: user, feedback, project or reference.
+  pub kind          String
+  pub body          String
+  -- The 1-based file line the body starts on.
+  pub body_line     usize
+  pub links         (Vec String)
+  pub valid_from    (Option String)
+  pub superseded_by (Option String)
+  -- Whether the file had a frontmatter block at all.
+  pub fronted       bool
+
+-- The file name without `.md`.
+pub stem : &str -> String
+stem file = ((file.strip_suffix ".md").unwrap_or file).to_string ()
+
+-- A frontmatter value: a double-quoted one is a JSON string, a single-quoted
+-- one doubles its quotes, anything else is as written.
+pub unquoted : &str -> String
+unquoted raw =
+  v     = raw.trim ()
+  inner = ((v.get (1..v.len ().saturating_sub 1)).unwrap_or v).to_string ()
+  | v.len () >= 2 && v.starts_with '"' && v.ends_with '"'   = (serde_json::from_str v : Result String serde_json::Error).unwrap_or inner
+  | v.len () >= 2 && v.starts_with '\'' && v.ends_with '\'' = inner.replace "''" "'"
+  | _                                                       = v.to_string ()
+
+-- The frontmatter's lines and where the body starts (an index into the lines),
+-- or None when the file has no frontmatter.
+fence : &[&str] -> Option (Vec String, usize)
+fence lines =
+  | (lines.first ()).map (\l -> l.trim_end ()) != Some "---" = None
+  | _                                                         =
+    close = ((lines.iter ().skip 1).position (\l -> l.trim_end () == "---"))?
+    kept  = (((lines.iter ().skip 1).take close).map (\l -> l.to_string ())).collect () : Vec String
+    Some (kept, close + 2)
+
+-- `key: value` pairs of the frontmatter, nested keys as `metadata.type`.
+pub fields : &[String] -> Vec (String, String)
+fields lines =
+  mut out    = Vec::new () : Vec (String, String)
+  mut parent = String::new ()
+  mut it = lines.iter ()
+  loop
+    Some line = it.next () else break
+    indented = line.starts_with ' ' || line.starts_with '\t'
+    | line.trim ().is_empty () || line.trim_start ().starts_with '#' = ()
+    | (line.find ':') is Some at                                     =
+      key   = ((line.get (0..at)).unwrap_or "").trim ()
+      value = (line.get (at + 1..line.len ())).unwrap_or ""
+      | indented && !parent.is_empty () = out.push (("{parent}.{key}", unquoted value))
+      | !indented && value.trim ().is_empty () =
+        parent := key.to_string ()
+      | !indented                       =
+        parent := String::new ()
+        out.push ((key.to_string (), unquoted value))
+  out
+
+field : &[(String, String)] -> &str -> Option String
+field pairs key = ((pairs.iter ().find (\p -> p.0 == key)).map (\p -> p.1.clone ())).filter (\v -> !v.is_empty ())
+
+-- What stands between each `open` and the `close` after it, in order.
+between : &str -> &str -> &str -> Vec String
+between text open close = (((text.split open).skip 1).filter_map (\part -> (part.find close).map (\at -> ((part.get (0..at)).unwrap_or "").to_string ()))).collect ()
+
+-- Each once, the first time it comes, empty ones left out.
+once : Vec String -> Vec String
+once items =
+  mut out = Vec::new () : Vec String
+  mut it = items.into_iter ()
+  loop
+    Some item = it.next () else break
+    | !item.is_empty () && !out.contains (&item) = out.push item
+  out
+
+-- `[[target]]` links, in order, each once; `[[target|label]]` links target.
+pub links_in : &str -> Vec String
+links_in text =
+  targets = (((between text "[[" "]]").iter ().filter (\t -> !t.contains '\n')).map (\t -> (((t.split '|').next ()).unwrap_or "").trim ().to_string ())).collect () : Vec String
+  once targets
+
+-- A memory file's text to its memory.
+pub parse : &str -> &str -> Memory
+parse file text =
+  lines = (text.lines ()).collect () : Vec (&str)
+  | fence (&lines) is Some found =
+    (front, start) = found
+    pairs = fields $ &front
+    body  = ((lines.get (start..lines.len ())).unwrap_or (&[])).join "\n"
+    kind  = (field (&pairs) "metadata.type").or_else (\-> field (&pairs) "type")
+    Memory {
+      file = file.to_string (),
+      name = (field (&pairs) "name").unwrap_or_else (\-> stem file),
+      description = (field (&pairs) "description").unwrap_or_default (),
+      kind = kind.unwrap_or_default (),
+      links = links_in $ &body,
+      body,
+      body_line = start + 1,
+      valid_from = (field (&pairs) "valid_from").or_else (\-> field (&pairs) "metadata.valid_from"),
+      superseded_by = (field (&pairs) "superseded_by").or_else (\-> field (&pairs) "metadata.superseded_by"),
+      fronted = true,
+    }
+  | _                            = Memory {
+    file = file.to_string (),
+    name = stem file,
+    description = String::new (),
+    kind = String::new (),
+    links = links_in text,
+    body = text.to_string (),
+    body_line = 1,
+    valid_from = None,
+    superseded_by = None,
+    fronted = false,
+  }
+
+-- The last part of a path.
+base_name : &str -> String
+base_name path =
+  trimmed = path.trim ()
+  (((trimmed.rsplit '/').next ()).unwrap_or trimmed).to_string ()
+
+-- The files MEMORY.md links to (`](file.md)`), in order.
+pub listed : &str -> Vec String
+listed index =
+  files = ((between index "](" ")").iter ().map (\t -> base_name t)).collect () : Vec String
+  once $ (files.into_iter ().filter (\f -> f.ends_with ".md")).collect ()
+
+-- A directory of memories: every `*.md` but MEMORY.md, and the files MEMORY.md lists.
+@derive Debug Clone PartialEq Eq
+pub data Store
+  pub memories (Vec Memory)
+  pub listed   (Vec String)
+  pub indexed  bool
+  pub index    String
+
+-- The directory's files (name, text) to its store, memories in file order.
+pub store_of : Vec (String, String) -> Store
+store_of files =
+  mut sorted = files
+  sorted.sort ()
+  index    = (sorted.iter ().find (\f -> f.0 == INDEX_FILE)).map (\f -> f.1.clone ())
+  memories = ((sorted.iter ().filter (\f -> f.0 != INDEX_FILE && f.0.ends_with ".md")).map (\f -> parse (&f.0) (&f.1))).collect () : Vec Memory
+  Store {
+    memories,
+    listed = listed $ (index.as_deref ()).unwrap_or "",
+    indexed = index.is_some (),
+    index = index.unwrap_or_default (),
+  }
+
+-- The memory a link or a `superseded_by` names: by name, else by file stem.
+pub named : &Store -> &str -> Option Memory
+named store target =
+  wanted = stem target
+  | (store.memories.iter ().find (\m -> m.name == wanted)) is Some m = Some (m.clone ())
+  | _                                                                = (store.memories.iter ().find (\m -> stem (&m.file) == wanted)).cloned ()
+
+-- Whether a memory is retired by a newer one.
+pub superseded : &Memory -> bool
+superseded m = m.superseded_by.is_some ()
+
+@cfg test
+sample : &'static str
+sample = "---\nname: muninn-first\ndescription: \"Hosts: muninn \\\"first\\\"\"\nmetadata:\n  node_type: memory\n  type: feedback\n  superseded_by: muninn-later\n---\n\nTest on muninn first, see [[no-root]] and [[fleet|the fleet]].\nAgain [[no-root]]."
+
+test "frontmatter, nested type, quoted description, links once each"
+  m = parse "muninn-first.md" sample
+  assert_eq! \-> m.name \-> "muninn-first"
+  assert_eq! \-> m.description \-> "Hosts: muninn \"first\""
+  assert_eq! \-> m.kind \-> "feedback"
+  assert_eq! \-> m.links \-> ["no-root".to_string (), "fleet".to_string ()].to_vec ()
+  assert_eq! \-> m.superseded_by \-> Some ("muninn-later".to_string ())
+  assert_eq! \-> m.valid_from \-> None
+  assert_eq! \-> m.body_line \-> 9
+  assert! \-> m.body.starts_with "\nTest on muninn" && m.fronted && superseded (&m)
+
+test "a file without frontmatter is a memory named after the file"
+  m = parse "loose.md" "just text [[a]]\n"
+  assert_eq! \-> m.name \-> "loose"
+  assert! \-> !m.fronted && m.description.is_empty () && m.kind.is_empty ()
+  assert_eq! \-> m.links \-> ["a".to_string ()].to_vec ()
+  open = parse "open.md" "---\nname: x\nno closing fence"
+  assert! \-> !open.fronted
+
+test "top-level type and valid_from, single quotes, comments, unclosed links"
+  m = parse "a.md" "---\n# a comment\nname: 'it''s'\ntype: user\nvalid_from: 2026-12-01\n---\nbody [[ ]] [[open"
+  assert_eq! \-> m.name \-> "it's"
+  assert_eq! \-> m.kind \-> "user"
+  assert_eq! \-> m.valid_from \-> Some ("2026-12-01".to_string ())
+  assert! \-> m.links.is_empty ()
+  assert_eq! \-> unquoted " plain " \-> "plain"
+  assert_eq! \-> unquoted "\"bad \\q\"" \-> "bad \\q"
+
+test "MEMORY.md lists files by their links"
+  idx = "# Memory\n- [A](a.md) — one\n- [B](./sub/b.md) — two [x](https://e.org) (a.md)\n- [A again](a.md)\n- [broken]("
+  assert_eq! \-> listed idx \-> ["a.md".to_string (), "b.md".to_string ()].to_vec ()
+
+test "a store: memories in file order, the index apart, names and stems resolve"
+  files = [("b.md".to_string (), "---\nname: bee\ndescription: b\n---\nx".to_string ()), ("MEMORY.md".to_string (), "- [B](b.md)".to_string ()), ("a.md".to_string (), "plain".to_string ()), ("notes.txt".to_string (), "skip".to_string ())].to_vec ()
+  s = store_of files
+  files = (s.memories.iter ().map (\m -> m.file.clone ())).collect () : Vec String
+  assert_eq! \-> files \-> ["a.md".to_string (), "b.md".to_string ()].to_vec ()
+  assert! \-> s.indexed && s.listed == ["b.md".to_string ()].to_vec ()
+  assert_eq! \-> (named (&s) "bee").map (\m -> m.file.clone ()) \-> Some ("b.md".to_string ())
+  assert_eq! \-> (named (&s) "b").map (\m -> m.name.clone ()) \-> Some ("bee".to_string ())
+  assert_eq! \-> (named (&s) "a.md").map (\m -> m.name.clone ()) \-> Some ("a".to_string ())
+  assert! \-> (named (&s) "zzz").is_none ()
+  empty = store_of $ Vec::new ()
+  assert! \-> !empty.indexed && empty.listed.is_empty ()

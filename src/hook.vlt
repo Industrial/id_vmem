@@ -1,0 +1,83 @@
+-- `vmem hook user-prompt-submit` (pure): Claude Code sends the prompt as JSON
+-- on stdin; the memories that match it go back as additionalContext. Only hits
+-- that score at least MIN_SCORE are sent, so a prompt about nothing in memory
+-- costs nothing. It fails open: anything unexpected prints nothing.
+
+import serde_json::{Map, Value}
+
+import crate::memory::Store
+import crate::recall::{Hit, Recalled, clipped, recall, rendered}
+
+pub const DEFAULT_HOOK_K : usize = 3
+
+-- A BM25 score under this is a word in common, not a memory about the prompt
+-- (on the 46 memories of the owner's .dotfiles, matching prompts scored 5.6 to
+-- 20, unrelated ones up to 4.2). A hit also needs RELATIVE of the best score.
+pub const MIN_SCORE : u32 = 5
+
+pub const RELATIVE : f64 = 0.6
+
+-- The prompt is cut to this many characters before it is matched.
+pub const MAX_PROMPT : usize = 2000
+
+-- The prompt and the session's working directory (empty when not given).
+pub payload : &str -> Option (String, String)
+payload text =
+  v      = ((serde_json::from_str text).ok ())? : Value
+  prompt = ((v.get "prompt").and_then (\p -> p.as_str ()))?
+  cwd    = ((v.get "cwd").and_then (\c -> c.as_str ())).unwrap_or ""
+  Some ((prompt.chars ().take MAX_PROMPT).collect (), cwd.to_string ())
+
+-- The recall, the weak hits and anything linked dropped, one matched line each.
+pub strong : &Store -> &str -> usize -> u32 -> Recalled
+strong store prompt k min =
+  r     = recall store prompt k false
+  top   = (r.hits.first ()).map_or 0.0 (\h -> h.score)
+  floor = f64::max (f64::from min) (top * RELATIVE)
+  Recalled {
+    hits = ((r.hits.into_iter ().filter (\h -> h.score >= floor)).map (\h -> one_line h)).collect (),
+    linked = Vec::new (),
+    query = clipped prompt 60,
+    ...r
+  }
+
+-- The JSON to print, or None when nothing matches well enough.
+pub answer : &Store -> &str -> usize -> u32 -> &str -> Option String
+answer store prompt k min dir =
+  r = strong store prompt k min
+  | r.hits.is_empty () = None
+  | _                  =
+    context = "Memories that may bear on this prompt (vmem; read a file for the rest):\n{rendered (&r) dir}"
+    inner   = [("hookEventName".to_string (), Value::from "UserPromptSubmit"), ("additionalContext".to_string (), Value::from context)].to_vec ()
+    outer   = [("hookSpecificOutput".to_string (), Value::Object ((inner.into_iter ().collect ()) : Map String Value))].to_vec ()
+    Some ((Value::Object ((outer.into_iter ().collect ()) : Map String Value)).to_string ())
+
+@cfg test
+fixture : Store
+fixture = crate::memory::store_of $ [("muninn-first.md".to_string (), "---\nname: muninn-first\ndescription: deploy to muninn before drakkar\ntype: feedback\n---\nmuninn is the test host.".to_string ()), ("other.md".to_string (), "---\nname: other\ndescription: something else entirely\ntype: user\n---\nhost".to_string ())].to_vec ()
+
+test "a prompt and its cwd from the payload; anything else is nothing"
+  assert_eq! \-> payload "{{\"prompt\":\"hi\",\"cwd\":\"/w\",\"session_id\":\"s\"}}" \-> Some (("hi".to_string (), "/w".to_string ()))
+  assert_eq! \-> payload "{{\"prompt\":\"hi\"}}" \-> Some (("hi".to_string (), String::new ()))
+  assert_eq! \-> payload "{{\"cwd\":\"/w\"}}" \-> None
+  assert_eq! \-> payload "nope" \-> None
+
+test "strong hits become additionalContext; weak ones and no hits print nothing"
+  s   = fixture ()
+  out = (answer (&s) "should I deploy to muninn first?" 3 0 "/m").expect "an answer"
+  v   = (serde_json::from_str (&out)).expect "json" : Value
+  assert_eq! \-> v["hookSpecificOutput"]["hookEventName"] \-> "UserPromptSubmit"
+  ctx = (v["hookSpecificOutput"]["additionalContext"].as_str ()).unwrap_or ""
+  assert! \-> ctx.contains "muninn-first [feedback]: deploy to muninn before drakkar" \-> "{ctx}"
+  assert! \-> !ctx.contains "other" \-> "{ctx}"
+  assert_eq! \-> answer (&s) "the weather today" 3 0 "/m" \-> None
+  assert_eq! \-> answer (&s) "deploy to muninn" 3 99 "/m" \-> None
+  long = strong (&s) (&"muninn {"x".repeat 100}") 3 0
+  assert_eq! \-> long.query.chars ().count () \-> 61
+  assert! \-> long.hits.iter ().all (\h -> h.lines.len () <= 1)
+
+one_line : Hit -> Hit
+one_line h = Hit {
+  lines = (h.lines.into_iter ().take 1).collect (),
+  ...h
+}

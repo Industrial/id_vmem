@@ -1,42 +1,223 @@
--- The command line, read without touching anything (pure).
+-- The command line, read without touching anything (pure), and where the
+-- memory directory is.
 
-pub const USAGE : &str = "usage: vmem [NAME]\n       vmem --version | --help\n\n  Greets NAME (default: world). Replace this program with your tool."
+import crate::recall::{DEFAULT_K, MAX_K}
+import crate::remember::Asked
+
+pub const USAGE : &str = "usage: vmem recall QUERY... [-k N] [--all]   the memories that match, best first\n       vmem remember --name N --description D --type T [--title T] < BODY\n                                               a new memory file and its MEMORY.md line\n       vmem lint                               dangling links, duplicates, superseded chains, unlisted files\n       vmem hook user-prompt-submit [-k N] [--min S]\n                                               Claude Code's UserPromptSubmit hook: matching memories as context\n       vmem mcp                                the MCP server on stdio (recall, remember, lint)\n       vmem dir                                the memory directory in use\n       vmem --version | --help\n\n  --dir D (any command) picks the directory; else VMEM_DIR; else\n  $CLAUDE_CONFIG_DIR (default ~/.claude)/projects/<the working directory, as a slug>/memory."
+
+-- What a tool call asks, from the command line or from MCP.
+@derive Debug Clone PartialEq Eq
+pub data Tool
+  = Recall String usize bool
+  | Remember Asked
+  | Lint
 
 @derive Debug Clone PartialEq Eq
 pub data Command
-  = Greet String
+  = Run Tool
+  -- remember, its body still to be read from stdin
+  | RememberStdin Asked
+  -- hook: most hits, and the least score a hit needs
+  | Hook usize u32
+  | Mcp
+  | Where
   | Help
   | Version
 
+@derive Debug Clone PartialEq Eq
+pub data Cli
+  pub command Command
+  pub dir     (Option String)
+
+-- The flags with a value, and the words that are not flags.
+@derive Debug Clone PartialEq Eq Default
+data Words
+  plain  (Vec String)
+  values (Vec (String, String))
+  all    bool
+
+valued : &'static [&'static str]
+valued = &["--dir", "-k", "--k", "--min", "--name", "--description", "--type", "--title"]
+
+words_of : &[String] -> Result Words String
+words_of args =
+  mut w = Words::default ()
+  mut it = args.iter ()
+  mut bad = None : Option String
+  loop
+    Some a = it.next () else break
+    | valued.contains (&a.as_str ()) =
+      | it.next () is Some v = w.values.push ((a.trim_start_matches '-').to_string (), v.clone ())
+      | _                    = bad := Some "{a} needs a value"
+    | a == "--all"                   = w.all := true
+    | a.starts_with "--" || (a.starts_with '-' && a.len () > 1) = bad := Some "no option named {a}"
+    | _                              = w.plain.push (a.clone ())
+  | bad is Some why = Err why
+  | _               = Ok w
+
+value : &Words -> &str -> Option String
+value w key = ((w.values.iter ().rev ()).find (\p -> p.0 == key)).map (\p -> p.1.clone ())
+
+k_of : &Words -> Result usize String
+k_of w =
+  | value w "k" is Some raw =
+    | raw.parse () is Ok n && n > 0 = Ok (min n MAX_K)
+    | _                              = Err "-k takes a number from 1 to {MAX_K}, not {raw}"
+  | _                       = Ok DEFAULT_K
+
+-- hook: -k, default DEFAULT_HOOK_K.
+hook_k : &Words -> Result usize String
+hook_k w =
+  | (value w "k").is_some () = k_of w
+  | _                        = Ok crate::hook::DEFAULT_HOOK_K
+
+-- hook: --min, default MIN_SCORE.
+min_of : &Words -> Result u32 String
+min_of w =
+  | value w "min" is Some raw =
+    | raw.parse () is Ok n = Ok n
+    | _                    = Err "--min takes a whole number, not {raw}"
+  | _                        = Ok crate::hook::MIN_SCORE
+
+min : usize -> usize -> usize
+min a b = std::cmp::min a b
+
+required : &Words -> &str -> Result String String
+required w key = (value w key).ok_or ("remember needs --{key}")
+
+command_of : &str -> &Words -> Result Command String
+command_of verb w =
+  rest = (w.plain.get (1..w.plain.len ())).unwrap_or (&[])
+  | verb == "recall"   =
+    query = rest.join " "
+    | query.trim ().is_empty () = Err ("recall needs a QUERY".to_string ())
+    | _                         = Ok (Command::Run (Tool::Recall query (k_of w)? w.all))
+  | verb == "remember" = Ok (Command::RememberStdin (Asked {
+    name = (required w "name")?,
+    description = (required w "description")?,
+    kind = (required w "type")?,
+    body = String::new (),
+    title = value w "title",
+  }))
+  | verb == "lint"     = Ok (Command::Run Tool::Lint)
+  | verb == "hook"     =
+    | rest.first ().map (\e -> e.as_str ()) == Some "user-prompt-submit" = Ok (Command::Hook (hook_k w)? (min_of w)?)
+    | _                                                                 = Err ("hook takes one event: user-prompt-submit".to_string ())
+  | verb == "mcp"      = Ok Command::Mcp
+  | verb == "dir"      = Ok Command::Where
+  | _                  = Err "no command named {verb}"
+
 -- The arguments after the program's name.
-pub parse_args : &[String] -> Result Command String
+pub parse_args : &[String] -> Result Cli String
 parse_args args =
   first = (args.first ()).map_or "" (\a -> a.as_str ())
-  | args.len () > 1                    = Err "one NAME at most, not {args.len ()} arguments"
-  | first == "--help" || first == "-h" = Ok Command::Help
-  | first == "--version"               = Ok Command::Version
-  | first.starts_with '-'              = Err "no option named {first}"
-  | first.is_empty ()                  = Ok (Command::Greet ("world".to_string ()))
-  | _                                  = Ok (Command::Greet (first.to_string ()))
+  | first == "--help" || first == "-h" || first == "help" = Ok (Cli {
+    command = Command::Help,
+    dir = None,
+  })
+  | first == "--version"                                  = Ok (Cli {
+    command = Command::Version,
+    dir = None,
+  })
+  | args.is_empty ()                                      = Err ("what should I do?".to_string ())
+  | _                                                     =
+    w    = (words_of args)?
+    verb = (w.plain.first ()).cloned ().unwrap_or_default ()
+    Ok (Cli {
+      command = (command_of (&verb) (&w))?,
+      dir = value (&w) "dir",
+    })
 
--- What `Greet` prints.
-pub greeting : &str -> String
-greeting name = "hello, {name}\n"
+-- Claude Code's name for a project directory: every character that is not a
+-- letter, a digit or a dash becomes a dash (`/home/tom/.dotfiles` is
+-- `-home-tom--dotfiles`).
+pub slug : &str -> String
+slug path = (path.chars ().map (\c -> dashed c)).collect ()
+
+dashed : char -> char
+dashed c =
+  | c.is_ascii_alphanumeric () || c == '-' = c
+  | _                                      = '-'
+
+-- Where the environment says the process is.
+@derive Debug Clone PartialEq Eq Default
+pub data Place
+  pub home   String
+  pub cwd    String
+  -- CLAUDE_CONFIG_DIR, VMEM_DIR
+  pub config (Option String)
+  pub dir    (Option String)
+
+-- The memory directory: --dir, else VMEM_DIR, else the project's under the
+-- Claude Code configuration directory.
+pub memory_dir : &Place -> Option String -> &str -> String
+memory_dir place flag cwd =
+  | flag is Some d       = d
+  | &place.dir is Some d = d.clone ()
+  | _                    =
+    config = (place.config.clone ()).unwrap_or_else (\-> "{place.home}/.claude")
+    "{config}/projects/{slug cwd}/memory"
 
 @cfg test
 words : &[&str] -> Vec String
 words xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
 
-test "a name, or the world"
-  assert_eq! \-> parse_args (&[]) \-> Ok (Command::Greet ("world".to_string ()))
-  assert_eq! \-> parse_args (&words (&["ada"])) \-> Ok (Command::Greet ("ada".to_string ()))
-  assert_eq! \-> greeting "ada" \-> "hello, ada\n"
+@cfg test
+command : &[&str] -> Result Command String
+command xs = (parse_args (&words xs)).map (\c -> c.command)
 
-test "help and version"
-  assert_eq! \-> parse_args (&words (&["--help"])) \-> Ok Command::Help
-  assert_eq! \-> parse_args (&words (&["-h"])) \-> Ok Command::Help
-  assert_eq! \-> parse_args (&words (&["--version"])) \-> Ok Command::Version
+test "recall: the query is every plain word; -k and --all"
+  assert_eq! \-> command (&["recall", "muninn", "deploy"]) \-> Ok (Command::Run (Tool::Recall ("muninn deploy".to_string ()) DEFAULT_K false))
+  assert_eq! \-> command (&["recall", "-k", "3", "x", "--all"]) \-> Ok (Command::Run (Tool::Recall ("x".to_string ()) 3 true))
+  assert_eq! \-> command (&["recall", "--k", "999", "x"]) \-> Ok (Command::Run (Tool::Recall ("x".to_string ()) MAX_K false))
+  assert_eq! \-> command (&["recall", "-k", "0", "x"]) \-> Err ("-k takes a number from 1 to 50, not 0".to_string ())
+  assert_eq! \-> command (&["recall"]) \-> Err ("recall needs a QUERY".to_string ())
+
+test "remember, lint, hook, mcp, dir, help, version"
+  r = command (&["remember", "--name", "n", "--description", "d", "--type", "user", "--title", "T"])
+  assert_eq! \-> r \-> Ok (Command::RememberStdin (Asked {
+    name = "n".to_string (),
+    description = "d".to_string (),
+    kind = "user".to_string (),
+    body = String::new (),
+    title = Some ("T".to_string ()),
+  }))
+  assert_eq! \-> command (&["remember", "--name", "n"]) \-> Err ("remember needs --description".to_string ())
+  assert_eq! \-> command (&["lint"]) \-> Ok (Command::Run Tool::Lint)
+  assert_eq! \-> command (&["hook", "user-prompt-submit", "-k", "2", "--min", "7"]) \-> Ok (Command::Hook 2 7)
+  assert_eq! \-> command (&["hook", "user-prompt-submit"]) \-> Ok (Command::Hook 3 5)
+  assert_eq! \-> command (&["hook", "user-prompt-submit", "--min", "x"]) \-> Err ("--min takes a whole number, not x".to_string ())
+  assert_eq! \-> command (&["hook", "stop"]) \-> Err ("hook takes one event: user-prompt-submit".to_string ())
+  assert_eq! \-> command (&["mcp"]) \-> Ok Command::Mcp
+  assert_eq! \-> command (&["dir"]) \-> Ok Command::Where
+  assert_eq! \-> command (&["-h"]) \-> Ok Command::Help
+  assert_eq! \-> command (&["--version"]) \-> Ok Command::Version
 
 test "what is refused, and why"
-  assert_eq! \-> parse_args (&words (&["--loud"])) \-> Err ("no option named --loud".to_string ())
-  assert_eq! \-> parse_args (&words (&["a", "b"])) \-> Err ("one NAME at most, not 2 arguments".to_string ())
+  assert_eq! \-> command (&[]) \-> Err ("what should I do?".to_string ())
+  assert_eq! \-> command (&["recall", "--loud", "x"]) \-> Err ("no option named --loud".to_string ())
+  assert_eq! \-> command (&["recall", "x", "-k"]) \-> Err ("-k needs a value".to_string ())
+  assert_eq! \-> command (&["fly"]) \-> Err ("no command named fly".to_string ())
+
+test "the directory: --dir, VMEM_DIR, the project's under the config dir"
+  d = parse_args (&words (&["lint", "--dir", "/m"]))
+  assert_eq! \-> (d.expect "cli").dir \-> Some ("/m".to_string ())
+  p = Place {
+    home = "/home/t".to_string (),
+    cwd = "/home/t/.dotfiles".to_string (),
+    ...Place::default ()
+  }
+  assert_eq! \-> slug "/home/t/.dotfiles" \-> "-home-t--dotfiles"
+  assert_eq! \-> memory_dir (&p) None "/home/t/.dotfiles" \-> "/home/t/.claude/projects/-home-t--dotfiles/memory"
+  assert_eq! \-> memory_dir (&p) (Some ("/f".to_string ())) "/x" \-> "/f"
+  c = Place {
+    config = Some ("/c".to_string ()),
+    ...p.clone ()
+  }
+  assert_eq! \-> memory_dir (&c) None "/a_b" \-> "/c/projects/-a-b/memory"
+  e = Place {
+    dir = Some ("/e".to_string ()),
+    ...p
+  }
+  assert_eq! \-> memory_dir (&e) None "/x" \-> "/e"
