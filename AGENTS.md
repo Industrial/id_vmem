@@ -9,12 +9,14 @@ binary `vmem`) and a flake (package, overlay, checks). It is part of a set of
 
 | Path | What |
 |------|------|
-| `src/cli.vlt` | Pure: the command line |
+| `src/memory.vlt` | Pure: one memory file (frontmatter, links) and a directory of them |
+| `src/recall.vlt`, `src/lint.vlt`, `src/remember.vlt` | Pure: BM25 recall, the lint findings, a new memory's writes |
+| `src/cli.vlt`, `src/tools.vlt`, `src/mcp.vlt`, `src/hook.vlt` | Pure: the command line, the tools, the MCP wire, the prompt hook |
 | `src/ports.vlt` | The capabilities: every way the program touches the world |
 | `src/app.vlt` | The program over the capabilities, tested on in-memory ones |
 | `src/live.vlt` | The real capabilities and the entry point; the only file that touches the machine |
 | `src/lib.rs`, `src/main.rs`, `tests/suite.rs` | `include!`s of the generated Rust, and the entry point |
-| `tests/vlt` | Tests of the binary itself |
+| `tests/vlt`, `tests/fixtures/memory` | Tests of the binary itself, on a synthetic memory directory |
 | `coverage.toml` | `min = N`, the coverage gate's minimum; nothing else is allowed in it |
 | `nix/package.nix` | The package, from `Cargo.lock` alone (no generated Cargo.nix) |
 | `devenv.nix` | The development environment; `flake.nix` never imports it |
