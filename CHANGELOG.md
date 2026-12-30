@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+### Fixes and other changes
+
+- chore(deps): bump 2 dependencies to their latest releases (#6) (097d0d2)
+
 ## 0.1.0
 
 First release.
