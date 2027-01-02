@@ -1,6 +1,6 @@
 [package]
 name = "id_vmem"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 authors = ["Industrial"]
 description = "Agent memory recalled on demand: BM25 recall, remember, lint and a prompt hook over a Claude Code memory directory"
